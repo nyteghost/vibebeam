@@ -46,6 +46,7 @@ namespace config {
     struct dd_t { enum class config_option_e {}; };
   };
   struct { bool remote_monitor_mute_audio = false; } video;
+  struct { bool host_adaptive_pacing = false; } stream;
 }
 namespace remote_session {
   enum class role_e { game, input, monitor };
@@ -57,10 +58,13 @@ namespace remote_session {
     return {capture_source_e::active_output, {}};
   }
 }
+namespace pyrowave::protocol { constexpr int BITSTREAM_FORMAT = 3; }
+namespace pacing { struct adaptive_pacing_t { bool enabled = false; }; }
 namespace video {
   enum class capture_source_e { synthetic_black, exact_output, active_output };
   struct config_t {
     int framerate = 60, encodingFramerate = 60000;
+    int videoFormat = 0, client_requested_bitrate = 0, bitrate = 0;
     bool input_only = false;
     capture_source_e capture_source {};
     std::optional<std::string> capture_output;
@@ -89,7 +93,7 @@ namespace remote_display_topology {
 namespace mail {
   constexpr int shutdown = 2, hdr = 3, idr = 4, invalidate_ref_frames = 5, dynamic_bitrate = 6;
 }
-constexpr int SS_ENC_VIDEO = 1, RTPA_TOTAL_SHARDS = 4;
+constexpr int SS_ENC_VIDEO = 1, RTPA_TOTAL_SHARDS = 4, MAX_AUDIO_PACKET_SIZE = 4096;
 namespace stream {
   enum class state_e { STOPPED };
 }
@@ -126,6 +130,9 @@ namespace stream {
       std::string ping_payload;
       crypto::cipher::gcm_t cipher;
       uint64_t gcm_iv_counter = 0;
+      std::atomic<int> pacing_bitrate_kbps {0};
+      bool adaptive_pacing_enabled = false;
+      pacing::adaptive_pacing_t adaptive_pacing;
     } video;
     struct {
       util::buffer_t<char> shards;
@@ -138,6 +145,7 @@ namespace stream {
       std::string ping_payload;
       uint32_t avRiKeyId = 0, sequenceNumber = 0, timestamp = 0;
     } audio;
+    struct { bool requested = false; crypto::aes_t key; std::uint32_t key_id = 0; } mic;
     std::atomic<state_e> state {};
     safe::mail_t mail;
     std::shared_ptr<input::input_t> input;
@@ -161,6 +169,7 @@ bool held(const std::shared_ptr<input_t> &input, int slot) {
 }
 std::shared_ptr<stream::session_t> start(input::guide_button_config_t binding) {
   rtsp_stream::launch_session_t pending {};
+  pending.iv.resize(16);
   pending.perm = crypto::PERM::_all_inputs; pending.id = 42; pending.client_uuid = "joining-client"; pending.guide_button = binding;
   auto startup = pending.clone_for_startup();
   // ANNOUNCE captures config by value and passes its startup snapshot to alloc.
@@ -184,6 +193,19 @@ int main(int argc, char **argv) {
     key(a, 124); assert(held(a, 1) && !held(a, 0));
     key(a, 124, true); assert(!held(a, 1) && platf::keyboard_events.empty());
     assert(a->guide_button_key == 124 && a->guide_button_controller == 1);
+  } else if (test == "mic_setup_moves_and_clones_independently") {
+    rtsp_stream::launch_session_t source {};
+    assert(!source.setup_mic.load());
+    source.iv.resize(16);
+    source.setup_mic.store(true);
+    auto recovery = std::make_shared<rtsp_stream::launch_session_t>(std::move(source));
+    std::optional<rtsp_stream::launch_session_t> deferred;
+    deferred = std::move(*recovery);
+    auto startup = deferred->clone_for_startup();
+    deferred->setup_mic.store(false);
+    assert(startup->setup_mic.load() && !deferred->clone_for_startup()->setup_mic.load());
+    stream::config_t negotiated {};
+    assert(stream::session::alloc(negotiated, *startup)->mic.requested);
   } else if (test == "distinct_concurrent_launches") {
     auto first = start({124, 0}), second = start({125, 1});
     auto a = first->input, b = second->input;
@@ -208,6 +230,7 @@ int main(int argc, char **argv) {
     key(a, 124, true); assert(!held(a, 1) && platf::keyboard_events.empty());
   } else if (test == "snapshot_value_survives_pending_mutation") {
     rtsp_stream::launch_session_t pending {}; pending.perm = crypto::PERM::_all_inputs; pending.guide_button = {124, 1};
+    pending.iv.resize(16);
     auto startup = pending.clone_for_startup();
     pending.guide_button = {125, 2};
     stream::config_t negotiated {}; auto stream = stream::session::alloc(negotiated, *startup);
@@ -216,6 +239,7 @@ int main(int argc, char **argv) {
     key(a, 124, true); assert(!held(a, 1));
   } else if (test == "target_snapshot_preserves_input_permissions_commands_audio") {
     rtsp_stream::launch_session_t pending {};
+    pending.iv.resize(16);
     pending.guide_button = {124, 1}; pending.input_only = true; pending.gcpersist = true;
     pending.perm = crypto::PERM::_all_inputs; pending.fps = 144000;
     pending.client_do_cmds.push_back({"client-start", false});

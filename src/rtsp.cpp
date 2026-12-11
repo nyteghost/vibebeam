@@ -222,6 +222,7 @@ namespace rtsp_stream {
     snapshot->device_name = device_name;
     snapshot->input_only = input_only;
     snapshot->gcpersist = gcpersist;
+    snapshot->setup_mic.store(setup_mic.load());
     snapshot->guide_button = guide_button;
     snapshot->client_display_mode_override = client_display_mode_override;
     snapshot->client_display_refresh_millihz = client_display_refresh_millihz;
@@ -2129,7 +2130,7 @@ namespace rtsp_stream {
     option.content = const_cast<char *>(seqn_str.c_str());
 
     // A new handshake starts here; a microphone SETUP from an earlier attempt does not carry over.
-    session->setup_mic = false;
+    session->setup_mic.store(false);
 
     std::stringstream ss;
 
@@ -2261,7 +2262,7 @@ namespace rtsp_stream {
       // when microphones are disabled; the stream is then simply never registered.
       port = net::map_port(mic_redirect::MIC_STREAM_PORT);
       if (mic_redirect::enabled()) {
-        session->setup_mic = true;
+        session->setup_mic.store(true);
       } else {
         BOOST_LOG(info) << "Ignoring microphone SETUP because stream_mic is disabled"sv;
       }
