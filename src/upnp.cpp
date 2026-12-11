@@ -16,6 +16,7 @@
 #include "confighttp.h"
 #include "globals.h"
 #include "logging.h"
+#include "mic_redirect.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "rtsp.h"
@@ -71,6 +72,7 @@ namespace upnp {
       auto video = std::to_string(net::map_port(stream::VIDEO_STREAM_PORT));
       auto audio = std::to_string(net::map_port(stream::AUDIO_STREAM_PORT));
       auto control = std::to_string(net::map_port(stream::CONTROL_PORT));
+      auto mic = std::to_string(net::map_port(mic_redirect::MIC_STREAM_PORT));
       auto gs_http = std::to_string(net::map_port(nvhttp::PORT_HTTP));
       auto gs_https = std::to_string(net::map_port(nvhttp::PORT_HTTPS));
       auto wm_http = std::to_string(net::map_port(confighttp::PORT_HTTPS));
@@ -83,6 +85,10 @@ namespace upnp {
         {{gs_http, gs_http, "TCP"s}, "Sunshine - Client HTTP"s},
         {{gs_https, gs_https, "TCP"s}, "Sunshine - Client HTTPS"s},
       });
+
+      if (config::audio.stream_mic) {
+        mappings.emplace_back(mapping_t {{mic, mic, "UDP"s}, "Sunshine - Microphone"s});
+      }
 
       // Only map port for the Web Manager if it is configured to accept connection from WAN
       if (net::from_enum_string(config::nvhttp.origin_web_ui_allowed) > net::LAN) {

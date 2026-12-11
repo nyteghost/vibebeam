@@ -1342,14 +1342,16 @@ namespace platf::linux_private_display {
         static_cast<unsigned int>(std::max(1, session.resolution_override ? session.resolution_override->width : session.width)),
         static_cast<unsigned int>(std::max(1, session.resolution_override ? session.resolution_override->height : session.height))
       };
-      refresh = display_device::Rational {static_cast<unsigned int>(std::max(1, session.fps)), 1};
+      // session.fps holds millihertz (60000 = 60 Hz) once the launch is negotiated; the
+      // helper accepts either unit and also honours a client display-mode override.
+      refresh = display_device::Rational {std::max(1u, rtsp_stream::effective_display_refresh_millihz(session)), 1000u};
     }
 
     // A managed output can synthesize the exact size the client asked for, but only
     // when a refresh rate is known. If the display settings left it unset, fall back
     // to the stream's frame rate rather than silently skipping the custom mode.
     if (resolution && !refresh && session.fps > 0 && is_managed_output(session.virtual_display_device_id)) {
-      refresh = display_device::Rational {static_cast<unsigned int>(session.fps), 1};
+      refresh = display_device::Rational {rtsp_stream::effective_display_refresh_millihz(session), 1000u};
     }
     auto mode_id = best_mode_id(*target_before, resolution, refresh);
     const bool prefer_highest = refresh && floating_point(*refresh) >= 9999.0;
@@ -1399,6 +1401,8 @@ namespace platf::linux_private_display {
       target_prefix + "enable",
       target_prefix + "mode." + mode_id,
       target_prefix + "vrrpolicy.always",
+      // A client may have rotated this output during an earlier session (/rotate-display).
+      target_prefix + "rotation.none",
     };
 
     const auto [mode_width, mode_height] = mode_size(*target_before, mode_id);
@@ -1823,6 +1827,7 @@ namespace platf::linux_private_display {
       if (entry.owned_client) {
         activate_arguments.push_back(prefix + "mode." + entry.mode_id);
         activate_arguments.push_back(prefix + "vrrpolicy.always");
+        activate_arguments.push_back(prefix + "rotation.none");
         const auto *output = find_output(*configuration, entry.name);
         const auto saved_scale =
           config::video.dd.virtual_display_scale_percent == 0 && output &&
@@ -2079,6 +2084,18 @@ namespace platf::linux_private_display {
     std::lock_guard lock {manager.mutex};
     const auto reservation = manager.reservations.find(client_reservation_identity(client_uuid));
     return reservation == manager.reservations.end() ? std::nullopt : std::make_optional(reservation->second);
+  }
+
+  bool rotate_output(const std::string &output_name, const int angle_degrees) {
+    const auto rotation = mode_policy::kscreen_rotation_name(angle_degrees);
+    if (!rotation || !is_private_output(output_name)) {
+      return false;
+    }
+    if (!execute_configuration({"output." + output_name + ".rotation." + std::string {*rotation}}, "rotation")) {
+      return false;
+    }
+    BOOST_LOG(info) << "Linux private display: rotated " << output_name << " to " << angle_degrees << " degrees.";
+    return true;
   }
 
   static bool revert_locked(

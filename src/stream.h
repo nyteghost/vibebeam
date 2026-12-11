@@ -184,4 +184,10 @@ namespace stream {
    * @return Number of sessions updated.
    */
   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
+
+  /**
+   * @brief Whether a client currently has a running streaming session.
+   * @param client_uuid The client's UUID; an empty UUID never matches.
+   */
+  bool has_running_session_for_client(const std::string &client_uuid);
 }  // namespace stream

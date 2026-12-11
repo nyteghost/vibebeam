@@ -972,6 +972,8 @@
     "restart_note": "Vibebeam is restarting to apply changes.",
     "stream_audio": "Stream Audio",
     "stream_audio_desc": "Whether to stream audio or not. Disabling this can be useful for streaming headless displays as second monitors.",
+    "stream_mic": "Client Microphone",
+    "stream_mic_desc": "Accept the microphone of clients that support it (VoidLink, Moonlight V+) and play it into a \"Vibebeam Microphone\" input on this host. Audio is accepted only when the client encrypts it.",
     "sunshine_name": "Vibebeam Name",
     "sunshine_name_desc": "The name displayed by Moonlight. If not specified, the PC's hostname is used",
     "sw_preset": "SW Presets",

@@ -916,6 +916,7 @@ export const settingsCategories: SettingsCategory[] = [
         id: 'audio_routing',
         fields: [
           boolean('stream_audio'),
+          boolean('stream_mic', { platform: 'linux' }),
           boolean('keep_sink_default'),
           boolean('auto_capture_sink'),
           text('audio_sink', { monospace: true, stacked: true }),
@@ -1163,6 +1164,7 @@ export const settingsDefaults: Record<string, unknown> = {
   rtss_allow_virtual_display_override: false,
   capture: '',
   stream_audio: true,
+  stream_mic: true,
   controller: true,
   origin_web_ui_allowed: 'lan',
   upnp: false,

@@ -82,6 +82,13 @@ namespace platf::linux_private_display {
   bool is_kernel_output(const std::string &output_name);
   std::optional<std::string> output_for_client(const std::string &client_uuid);
 
+  /**
+   * @brief Rotate a private streaming output by a clockwise angle (0, 90, 180 or 270 degrees).
+   *        Physical monitors are never touched. Every session start resets the rotation.
+   * @return false when the output is not private, the angle is invalid, or KScreen refused it.
+   */
+  bool rotate_output(const std::string &output_name, int angle_degrees);
+
   /** Queue topology restoration through the session helper; true means accepted. */
   bool revert();
 

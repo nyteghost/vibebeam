@@ -42,3 +42,37 @@ TEST(CryptoCertificate, GeneratedCredentialsPreservePairingContract) {
   EXPECT_TRUE(crypto::verify256(cert, challenge, proof));
   EXPECT_FALSE(crypto::verify256(cert, "altered", proof));
 }
+
+TEST(CryptoCbc, DecryptRoundTripsAndRejectsBadInput) {
+  crypto::aes_t key(16, 0x42);
+  crypto::aes_t iv(16, 0x07);
+  const std::string plaintext = "client microphone frame";
+
+  crypto::cipher::cbc_t enc {key, true};
+  std::vector<std::uint8_t> cipher(crypto::cipher::round_to_pkcs7_padded(plaintext.size() + 1));
+  auto enc_iv = iv;
+  const auto bytes = enc.encrypt(plaintext, cipher.data(), &enc_iv);
+  ASSERT_EQ(bytes, 32);
+  cipher.resize(bytes);
+  const std::string_view cipher_view {reinterpret_cast<const char *>(cipher.data()), cipher.size()};
+
+  crypto::cipher::cbc_t dec {key, true};
+  std::vector<std::uint8_t> out;
+  auto dec_iv = iv;
+  ASSERT_EQ(dec.decrypt(cipher_view, out, &dec_iv), 0);
+  EXPECT_EQ(std::string(out.begin(), out.end()), plaintext);
+
+  // The context is reused across packets; a second decrypt with a fresh IV still works.
+  dec_iv = iv;
+  ASSERT_EQ(dec.decrypt(cipher_view, out, &dec_iv), 0);
+  EXPECT_EQ(std::string(out.begin(), out.end()), plaintext);
+
+  EXPECT_EQ(dec.decrypt(cipher_view.substr(0, 31), out, &dec_iv), -1);
+  EXPECT_EQ(dec.decrypt(std::string_view {}, out, &dec_iv), -1);
+
+  crypto::aes_t wrong_key(16, 0x43);
+  crypto::cipher::cbc_t wrong {wrong_key, true};
+  dec_iv = iv;
+  const auto rc = wrong.decrypt(cipher_view, out, &dec_iv);
+  EXPECT_TRUE(rc == -1 || std::string(out.begin(), out.end()) != plaintext);
+}

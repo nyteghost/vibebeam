@@ -220,6 +220,16 @@ if(NOT TARGET Boost::algorithm OR
 endif()
 find_package(OpenSSL REQUIRED)
 
+# The application build defines Opus::opus; a standalone test configure finds the system library.
+if(NOT TARGET Opus::opus)
+    find_path(SUNSHINE_TEST_OPUS_INCLUDE_DIR opus/opus.h REQUIRED)
+    find_library(SUNSHINE_TEST_OPUS_LIBRARY opus REQUIRED)
+    add_library(Opus::opus UNKNOWN IMPORTED)
+    set_target_properties(Opus::opus PROPERTIES
+        IMPORTED_LOCATION "${SUNSHINE_TEST_OPUS_LIBRARY}"
+        INTERFACE_INCLUDE_DIRECTORIES "${SUNSHINE_TEST_OPUS_INCLUDE_DIR}")
+endif()
+
 set(SUNSHINE_TEST_SOCKET_LIBRARIES "")
 if(WIN32)
     set(SUNSHINE_TEST_SOCKET_LIBRARIES ws2_32 mswsock)
@@ -402,6 +412,29 @@ sunshine_add_test_target(
         "${CMAKE_CURRENT_LIST_DIR}/unit/test_crypto.cpp"
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
     LINK_LIBRARIES GTest::gtest nlohmann_json::nlohmann_json OpenSSL::Crypto
+)
+
+sunshine_add_test_target(
+    NAME test_fast_mic_mixer
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_mic_mixer.cpp"
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_mixer.cpp"
+    LINK_LIBRARIES GTest::gtest Opus::opus
+)
+
+sunshine_add_test_target(
+    NAME test_fast_mic_protocol
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_mic_protocol.cpp"
+    PRODUCT_SOURCES
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_protocol.cpp"
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_mixer.cpp"
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
+    LINK_LIBRARIES GTest::gtest nlohmann_json::nlohmann_json OpenSSL::Crypto Opus::opus
 )
 
 if(SUNSHINE_TEST_ENABLE_COMPONENT)

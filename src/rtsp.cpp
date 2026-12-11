@@ -39,6 +39,7 @@ extern "C" {
 #include "globals.h"
 #include "input.h"
 #include "logging.h"
+#include "mic_redirect.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "pyrowave_protocol.h"
@@ -2043,6 +2044,9 @@ namespace rtsp_stream {
     auto seqn_str = std::to_string(req->sequenceNumber);
     option.content = const_cast<char *>(seqn_str.c_str());
 
+    // A new handshake starts here; a microphone SETUP from an earlier attempt does not carry over.
+    session->setup_mic = false;
+
     std::stringstream ss;
 
     // Tell the client about our supported features
@@ -2051,6 +2055,13 @@ namespace rtsp_stream {
     // Always request new control stream encryption if the client supports it
     uint32_t encryption_flags_supported = SS_ENC_CONTROL_V2 | SS_ENC_AUDIO;
     uint32_t encryption_flags_requested = SS_ENC_CONTROL_V2;
+
+    // Foundation-compatible clients encrypt the microphone stream when the host asks for it.
+    // Microphone audio is only ever accepted encrypted, so always request it.
+    if (mic_redirect::enabled()) {
+      encryption_flags_supported |= mic_redirect::SS_ENC_MIC;
+      encryption_flags_requested |= mic_redirect::SS_ENC_MIC;
+    }
 
     // Determine the encryption desired for this remote endpoint
     auto encryption_mode = net::encryption_mode_for_address(socket->sock.remote_endpoint().address());
@@ -2149,6 +2160,15 @@ namespace rtsp_stream {
       port = net::map_port(stream::VIDEO_STREAM_PORT);
     } else if (type == "control"sv) {
       port = net::map_port(stream::CONTROL_PORT);
+    } else if (type == "mic"sv) {
+      // Clients treat a failed microphone SETUP as a failed connection, so answer it even
+      // when microphones are disabled; the stream is then simply never registered.
+      port = net::map_port(mic_redirect::MIC_STREAM_PORT);
+      if (mic_redirect::enabled()) {
+        session->setup_mic = true;
+      } else {
+        BOOST_LOG(info) << "Ignoring microphone SETUP because stream_mic is disabled"sv;
+      }
     } else {
       cmd_not_found(server, socket, session, std::move(req));
       return false;

@@ -243,6 +243,15 @@ namespace crypto {
        * @return The total length of the ciphertext written into cipher. Returns -1 in case of an error.
        */
       int encrypt(const std::string_view &plaintext, std::uint8_t *cipher, aes_t *iv);
+
+      /**
+       * @brief Decrypts AES CBC ciphertext.
+       * @param cipher The ciphertext; its length must be a multiple of the block size.
+       * @param plaintext Receives the plaintext, with PKCS#7 padding removed when padding is enabled.
+       * @param iv The initialization vector used for the encryption.
+       * @return 0 on success, -1 on failure (including a malformed padding block).
+       */
+      int decrypt(const std::string_view &cipher, std::vector<std::uint8_t> &plaintext, aes_t *iv);
     };
   }  // namespace cipher
 }  // namespace crypto

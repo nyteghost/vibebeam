@@ -80,3 +80,13 @@ TEST(LinuxPrivateDisplayModePolicy, RecognizesKScreenFailuresDespiteSuccessfulEx
   EXPECT_TRUE(policy::doctor_reported_failure("kscreen.doctor: Invalid config.\n"));
   EXPECT_FALSE(policy::doctor_reported_failure("kscreen.doctor: Set output position QPoint(0,0)\n"));
 }
+
+TEST(LinuxPrivateDisplayModePolicy, MapsFoundationRotationAnglesToKScreenNames) {
+  EXPECT_EQ(policy::kscreen_rotation_name(0), "none");
+  EXPECT_EQ(policy::kscreen_rotation_name(90), "right");
+  EXPECT_EQ(policy::kscreen_rotation_name(180), "inverted");
+  EXPECT_EQ(policy::kscreen_rotation_name(270), "left");
+  EXPECT_FALSE(policy::kscreen_rotation_name(-90).has_value());
+  EXPECT_FALSE(policy::kscreen_rotation_name(45).has_value());
+  EXPECT_FALSE(policy::kscreen_rotation_name(360).has_value());
+}

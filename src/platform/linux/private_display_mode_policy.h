@@ -9,6 +9,7 @@
 #include <charconv>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string_view>
 
 namespace platf::linux_private_display::mode_policy {
@@ -47,6 +48,25 @@ namespace platf::linux_private_display::mode_policy {
     const bool managed_output
   ) noexcept {
     return has_resolution && has_refresh && !prefer_highest && managed_output;
+  }
+
+  /**
+   * @brief KScreen rotation name for a clockwise angle in degrees (Foundation's /rotate-display).
+   * @return nothing for an angle other than 0, 90, 180 or 270.
+   */
+  [[nodiscard]] inline std::optional<std::string_view> kscreen_rotation_name(const int angle_degrees) noexcept {
+    switch (angle_degrees) {
+      case 0:
+        return "none";
+      case 90:
+        return "right";
+      case 180:
+        return "inverted";
+      case 270:
+        return "left";
+      default:
+        return std::nullopt;
+    }
   }
 
   // KScreen 6.4 can report a parse/apply failure and still exit successfully.

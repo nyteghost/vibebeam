@@ -1109,6 +1109,33 @@ dualsense_haptics_gain = 1.5
     </tr>
 </table>
 
+### stream_mic
+
+<table>
+    <tr>
+        <td>Description</td>
+        <td colspan="2">
+            Accept the client's microphone from clients that support it (Foundation-compatible clients such as
+            VoidLink and Moonlight V+) and play it into a "Vibebeam Microphone" input device on the host, so host
+            applications can record the client's voice. The client sends Opus over UDP port 48001 (RTSP port + 12);
+            the host requests microphone encryption and drops any microphone audio that is not encrypted with the
+            session key. Currently implemented on Linux (PulseAudio or PipeWire); other host platforms ignore it.
+        </td>
+    </tr>
+    <tr>
+        <td>Default</td>
+        <td colspan="2">@code{}
+            enabled
+            @endcode</td>
+    </tr>
+    <tr>
+        <td>Example</td>
+        <td colspan="2">@code{}
+            stream_mic = disabled
+            @endcode</td>
+    </tr>
+</table>
+
 ### adapter_name
 
 <table>

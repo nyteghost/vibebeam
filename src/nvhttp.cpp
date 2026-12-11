@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -7066,25 +7067,11 @@ launch_session->exact_target_hold.reset();
   }
 #endif
 
-  void setBitrate(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
-    print_req<SunshineHTTPS>(request);
-
-    pt::ptree tree;
-    auto g = util::fail_guard([&]() {
-      std::ostringstream data;
-      pt::write_xml(data, tree);
-      response->write(data.str());
-      response->close_connection_after_response = true;
-    });
-
-    if (!bitrate_policy::authorize(verified_client, tree, [](const std::string &message) {
-          BOOST_LOG(warning) << message;
-        })) {
-      return;
-    }
-
-    auto args = request->parse_query_string();
-    const int requested = (int) util::from_view(get_arg(args, "bitrate", "0"));
+  /**
+   * @brief Apply a runtime bitrate request from a verified client to its active sessions.
+   * Writes the result (status_code, applied bitrate) into @p tree.
+   */
+  void apply_runtime_bitrate(const verified_client_t &verified_client, const int requested, pt::ptree &tree) {
     if (requested <= 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7124,7 +7111,69 @@ launch_session->exact_target_hold.reset();
 
     BOOST_LOG(info) << "Client ["sv << verified_client->name << "] set runtime bitrate to "sv << applied << " kbps ("sv << updated << " session(s))"sv;
     tree.put("root.bitrate", applied);
+    // Foundation-compatible clients also read the applied value from these attributes.
+    tree.put("root.<xmlattr>.bitrate", applied);
+    tree.put("root.<xmlattr>.clientname", verified_client->name);
     tree.put("root.<xmlattr>.status_code", 200);
+  }
+
+  void setBitrate(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
+    print_req<SunshineHTTPS>(request);
+
+    pt::ptree tree;
+    auto g = util::fail_guard([&]() {
+      std::ostringstream data;
+      pt::write_xml(data, tree);
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    });
+
+    if (!bitrate_policy::authorize(verified_client, tree, [](const std::string &message) {
+          BOOST_LOG(warning) << message;
+        })) {
+      return;
+    }
+
+    auto args = request->parse_query_string();
+    apply_runtime_bitrate(verified_client, (int) util::from_view(get_arg(args, "bitrate", "0")), tree);
+  }
+
+  /**
+   * @brief Foundation-compatible dynamic stream parameter change (/stream/settings?type=N&value=V).
+   *        Only the bitrate (type 2) can change mid-stream on this host; other types are refused.
+   */
+  void setStreamSettings(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
+    print_req<SunshineHTTPS>(request);
+
+    pt::ptree tree;
+    auto g = util::fail_guard([&]() {
+      std::ostringstream data;
+      pt::write_xml(data, tree);
+      response->write(data.str());
+      response->close_connection_after_response = true;
+    });
+
+    if (!bitrate_policy::authorize(verified_client, tree, [](const std::string &message) {
+          BOOST_LOG(warning) << message;
+        })) {
+      return;
+    }
+
+    constexpr int dynamic_param_bitrate = 2;
+    auto args = request->parse_query_string();
+    const auto type = get_arg(args, "type", "");
+    const auto value = get_arg(args, "value", "");
+    if (type.empty() || value.empty()) {
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Missing type or value parameter");
+      return;
+    }
+    if ((int) util::from_view(type) != dynamic_param_bitrate) {
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Only the bitrate (type 2) can change during a stream on this host");
+      return;
+    }
+    apply_runtime_bitrate(verified_client, (int) util::from_view(value), tree);
   }
 
   /**
@@ -7187,6 +7236,74 @@ launch_session->exact_target_hold.reset();
     headers.emplace("X-Content-Type-Options", "nosniff");
     response->write(SimpleWeb::StatusCode::success_ok, report.dump(), headers);
     response->close_connection_after_response = true;
+  }
+
+  /**
+   * @brief Foundation-compatible display rotation (/rotate-display?angle=0|90|180|270).
+   *        Rotates only the requesting client's private streaming output (or the shared private
+   *        output in shared mode) while that client is streaming; physical monitors are never
+   *        touched, and the next session start resets the rotation.
+   */
+  void rotateDisplay(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
+    nlohmann::json body;
+    auto status = SimpleWeb::StatusCode::success_ok;
+    auto fail = [&](SimpleWeb::StatusCode code, int status_code, std::string_view message) {
+      status = code;
+      body["status_code"] = status_code;
+      body["status_message"] = message;
+      body["success"] = false;
+    };
+    auto g = util::fail_guard([&]() {
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json");
+      response->write(status, body.dump(), headers);
+      response->close_connection_after_response = true;
+    });
+
+    auto args = request->parse_query_string();
+    const auto angle_arg = args.find("angle");
+    int angle = -1;
+    if (angle_arg != args.end()) {
+      const auto &text = angle_arg->second;
+      const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), angle);
+      if (ec != std::errc {} || end != text.data() + text.size()) {
+        angle = -1;
+      }
+    }
+    if (angle != 0 && angle != 90 && angle != 180 && angle != 270) {
+      fail(SimpleWeb::StatusCode::client_error_bad_request, 400, "Invalid angle value. Must be 0, 90, 180, or 270");
+      return;
+    }
+
+#if defined(__linux__)
+    if (!stream::has_running_session_for_client(verified_client->uuid)) {
+      fail(SimpleWeb::StatusCode::client_error_not_found, 404, "No active session for this client");
+      return;
+    }
+    auto output = platf::linux_private_display::output_for_client(verified_client->uuid);
+    if (!output && config::video.virtual_display_mode == config::video_t::virtual_display_mode_e::shared) {
+      if (auto active = config::get_active_output_name(); !active.empty()) {
+        output = std::move(active);
+      }
+    }
+    if (!output || !platf::linux_private_display::is_private_output(*output)) {
+      fail(SimpleWeb::StatusCode::client_error_not_found, 404, "This stream is not using a private virtual display; only those can be rotated");
+      return;
+    }
+    if (!platf::linux_private_display::rotate_output(*output, angle)) {
+      fail(SimpleWeb::StatusCode::server_error_internal_server_error, 500, "Failed to change display rotation");
+      return;
+    }
+    BOOST_LOG(info) << "Client ["sv << verified_client->name << "] rotated "sv << *output << " to "sv << angle << " degrees"sv;
+    body["status_code"] = 200;
+    body["status_message"] = "OK";
+    body["success"] = true;
+    body["angle"] = angle;
+    body["display_name"] = *output;
+    body["message"] = "Display rotation changed successfully";
+#else
+    fail(SimpleWeb::StatusCode::server_error_not_implemented, 501, "Display rotation is not supported on this platform");
+#endif
   }
 
   void getAbrCapabilities(resp_https_t response, req_https_t request) {
@@ -7682,6 +7799,40 @@ launch_session->exact_target_hold.reset();
           BOOST_LOG(warning) << message;
         }
       );
+    };
+    https_server.resource["^/stream/settings$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
+      bitrate_policy::run(
+        response, request,
+        [](const auto &req) { return get_verified_cert(req); },
+        run_blocking_nvhttp,
+        [](auto resp, auto req, const verified_client_t &client) {
+          setStreamSettings(std::move(resp), std::move(req), client);
+        },
+        [request](const std::string &message) {
+          print_req<SunshineHTTPS>(request);
+          BOOST_LOG(warning) << message;
+        }
+      );
+    };
+    https_server.resource["^/rotate-display$"]["GET"] = [run_blocking_nvhttp](auto response, auto request) {
+      print_req<SunshineHTTPS>(request);
+      const auto client = get_verified_cert(request);
+      if (!has_client_perm(client, PERM::_allow_view)) {
+        log_permission_denied("RotateDisplay"sv, "View stream"sv, client, true);
+        response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+        response->close_connection_after_response = true;
+        return;
+      }
+      // KScreen can take seconds; never block the listener.
+      run_blocking_nvhttp(response, "rotate", [response, request]() mutable {
+        const auto current = get_verified_cert(request);
+        if (!has_client_perm(current, PERM::_allow_view)) {
+          response->write(SimpleWeb::StatusCode::client_error_unauthorized);
+          response->close_connection_after_response = true;
+          return;
+        }
+        rotateDisplay(std::move(response), std::move(request), current);
+      });
     };
     https_server.resource["^/vibebeam/monitors$"]["GET"] = getMonitors;
     https_server.resource["^/api/abr/capabilities$"]["GET"] = getAbrCapabilities;

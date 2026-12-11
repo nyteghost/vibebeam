@@ -51,6 +51,7 @@ extern "C" {
 #include "haptics_gain.h"
 #include "input.h"
 #include "logging.h"
+#include "mic_redirect.h"
 #include "network.h"
 #include "nvhttp.h"
 #include "host_stream_control.h"
@@ -694,6 +695,15 @@ namespace stream {
     } control;
 
     std::uint32_t launch_session_id;
+
+    // Client microphone (Foundation-compatible "streamid=mic").
+    struct {
+      bool requested = false;  ///< the client completed microphone SETUP
+      bool registered = false;  ///< registered with mic_redirect (touched by start/join only)
+      crypto::aes_t key;
+      std::uint32_t key_id = 0;
+    } mic;
+
     std::mutex metadata_mutex;
     std::string device_name;
     std::string history_device_name;
@@ -875,6 +885,19 @@ namespace stream {
 
   int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
     return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps);
+  }
+
+  bool has_running_session_for_client(const std::string &client_uuid) {
+    if (client_uuid.empty()) {
+      return false;
+    }
+    for (const auto &session : rtsp_stream::get_sessions_snapshot()) {
+      if (session && session->state.load(std::memory_order_relaxed) == session::state_e::RUNNING &&
+          session::uuid_match(*session, client_uuid)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static const char *state_name(session::state_e st) {
@@ -3696,6 +3719,11 @@ namespace stream {
       // Release input before any potentially hung capture joins.
       input::reset(session.input);
 
+      if (session.mic.registered) {
+        session.mic.registered = false;
+        mic_redirect::remove_source(session.launch_session_id);
+      }
+
       // Current Nvidia drivers have a bug where NVENC can deadlock the encoder thread with hardware-accelerated
       // GPU scheduling enabled. If this happens, we will terminate ourselves and the service can restart.
       // The alternative is that Sunshine can never start another session until it's manually restarted.
@@ -3908,6 +3936,23 @@ namespace stream {
       }
 
       session.pingTimeout = std::chrono::steady_clock::now() + config::stream.ping_timeout;
+
+      if (session.mic.requested && mic_redirect::enabled()) {
+        std::string client_name;
+        {
+          std::lock_guard lg {session.metadata_mutex};
+          client_name = session.device_name;
+        }
+        mic_redirect::add_source(
+          session.launch_session_id,
+          addr,
+          session.mic.key,
+          session.mic.key_id,
+          (session.config.encryptionFlagsEnabled & mic_redirect::SS_ENC_MIC) != 0,
+          client_name
+        );
+        session.mic.registered = true;
+      }
 
       if (!session.audio_disabled) {
         session.audioThread = std::thread {audioThread, &session};
@@ -4256,6 +4301,10 @@ namespace stream {
         session->audio.sequenceNumber = 0;
         session->audio.timestamp = 0;
       }
+
+      session->mic.requested = launch_session.setup_mic.load();
+      session->mic.key = launch_session.gcm_key;
+      session->mic.key_id = util::endian::big(*(std::uint32_t *) launch_session.iv.data());
 
       session->control.peer = nullptr;
       session->state.store(state_e::STOPPED, std::memory_order_relaxed);
