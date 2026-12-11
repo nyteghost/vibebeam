@@ -20,7 +20,9 @@ def method(source, signature):
 root = Path(sys.argv[1]).resolve()
 platform = root / "src/platform/linux"
 read = lambda name: (platform / name).read_text()
-graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare")
+# prepare() only adds transfer timing around prepare_uninstrumented(), which routes the frame.
+assert "prepare_uninstrumented(display, device, surface, path)" in method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare(")
+graphics = method(read("graphics.cpp"), "std::optional<rgb_t> rgb_import_t::prepare_uninstrumented(")
 vulkan = method(read("vulkan_encode.cpp"), "bool prepare_source(")
 pyro = method(read("pyrowave_core.cpp"), "Vulkan::ImageHandle prepare_surface(")
 
@@ -83,7 +85,11 @@ namespace egl {
     } snapshot;
     bool snapshot_logged = false;
     bool direct_logged = false;
-    std::optional<int> prepare(int*, int*, const Surface&);
+    std::optional<int> prepare_uninstrumented(int*, int*, const Surface&, int&);
+    std::optional<int> prepare(int *display, int *device, const Surface &surface) {
+      int path = -1;
+      return prepare_uninstrumented(display, device, surface, path);
+    }
   };
   std::optional<int> import_source(int*, const Surface &s) {
     if (int result = direct(s)) return result;

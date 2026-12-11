@@ -42,7 +42,6 @@ skip_revert = process[skip_start:skip_end]
 program = r'''
 #include <cassert>
 #include <chrono>
-#include "tests/support/native_mutation_test_stub.h"
 #include <functional>
 #include <iostream>
 #include <mutex>

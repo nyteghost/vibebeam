@@ -129,7 +129,7 @@ program = r'''
 #include <string>
 #include <thread>
 #include <vector>
-#include "tests/support/native_mutation_test_stub.h"
+#include "src/platform/windows/display_helper_borrow_gate.h"
 
 using namespace std::chrono_literals;
 namespace display_helper::borrow {

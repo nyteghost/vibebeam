@@ -81,7 +81,7 @@ api_edges=r'''
 #include <optional>
 #include <sstream>
 #include <unordered_map>
-namespace crypto {enum class PERM:unsigned {_no=0,_all=0x07ffffff};}
+namespace crypto {enum class PERM:unsigned {_no=0,_all=0x07ffffff,_all_persisted=0x07ffffff};}
 namespace util {template<class T> T get_non_string_json_value(const nlohmann::json &j,const std::string &key,T fallback) {return j.value(key,fallback);}}
 int full_updates=0;
 namespace nvhttp {

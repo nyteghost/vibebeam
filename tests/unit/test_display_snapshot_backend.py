@@ -49,7 +49,6 @@ def program(root):
 #include <vector>
 #include "src/platform/windows/display_helper_borrow_gate.h"
 #include "src/platform/windows/display_snapshot_restore.h"
-#include "tests/support/native_mutation_test_stub.h"
 using namespace std::chrono_literals;
 namespace display_helper::borrow {
   inline std::atomic<bool> &helper_process() { static std::atomic<bool> value {false}; return value; }

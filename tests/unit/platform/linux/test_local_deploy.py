@@ -479,7 +479,7 @@ class NativePackageTests(unittest.TestCase):
                 self.assertEqual(result.getmember('usr/bin/vibepollo').linkname, f'vibepollo-{version}')
             if deploy.shutil.which('pacman'):
                 self.assertEqual(deploy.run('pacman', '-Qp', '--', destination, stderr=subprocess.PIPE).stdout.strip(),
-                                 'vibepollo ' + deploy.arch_package_version(version))
+                                 'vibebeam ' + deploy.arch_package_version(version))
 
     def test_package_phase_does_not_require_existing_account(self):
         with tempfile.TemporaryDirectory() as temporary:

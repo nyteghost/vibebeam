@@ -19,7 +19,7 @@ elseif(NOT error MATCHES "is not a prefix of file")
 else()
     message(STATUS "Reproduced the Boost.Locale source_group failure")
 endif()
-set(patch "${REPO}/cmake/dependencies/PatchBoostLocale.cmake")
+set(patch "${REPO}/cmake/dependencies/patches/boost_locale_source_group.cmake")
 foreach(attempt RANGE 1 2)
     execute_process(COMMAND "${CMAKE_COMMAND}" "-DBOOST_SOURCE_DIR=${TEST_ROOT}" -P "${patch}"
         RESULT_VARIABLE result)
