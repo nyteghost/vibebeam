@@ -30,33 +30,52 @@ namespace speedtest {
     return std::min(value, down_max_bytes);
   }
 
-  admission_e
-  admission_t::try_begin(std::size_t active_sessions, const std::string &client_id) {
-    if (active_sessions > 0) {
-      return admission_e::streaming;
-    }
+  admission_e admission_t::try_begin(std::size_t active_sessions, const std::string &client_id,
+                                     leg_e leg, clock::time_point now) {
+    if (active_sessions > 0) return admission_e::streaming;
     std::lock_guard lock(mutex);
-    if (refs == 0) {
+    if (client_id.empty() || (!holder.empty() && (holder != client_id || cancelled()))) return admission_e::busy;
+    auto &count = active.at(static_cast<std::size_t>(leg));
+    const unsigned limit = leg == leg_e::down || leg == leg_e::upload ? 4 : 1;
+    if (count >= limit || (leg == leg_e::internet && now < next_internet)) return admission_e::busy;
+    if (now >= request_window) {
+      request_window = now + std::chrono::seconds(1);
+      requests = 0;
+    }
+    if (requests >= 96) return admission_e::busy;
+    if (leg == leg_e::internet) next_internet = now + std::chrono::seconds(30);
+    if (holder.empty()) {
       holder = client_id;
-      refs = 1;
-      return admission_e::ok;
+      stopping.store(false, std::memory_order_relaxed);
     }
-    if (holder == client_id) {
-      ++refs;
-      return admission_e::ok;
-    }
-    return admission_e::busy;
+    ++requests;
+    ++count;
+    return admission_e::ok;
   }
 
-  void
-  admission_t::end(const std::string &client_id) {
+  void admission_t::end(const std::string &client_id, leg_e leg) {
     std::lock_guard lock(mutex);
-    if (refs == 0 || holder != client_id) {
-      return;
+    auto &count = active.at(static_cast<std::size_t>(leg));
+    if (!count || holder != client_id) return;
+    --count;
+    if (std::none_of(active.begin(), active.end(), [](auto n) { return n != 0; })) holder.clear();
+  }
+
+  void admission_t::cancel(std::string_view client_id) {
+    std::lock_guard lock(mutex);
+    if (!holder.empty() && holder == client_id) stopping.store(true, std::memory_order_relaxed);
+  }
+
+  bool admission_t::consume(std::size_t bytes, clock::time_point now) {
+    std::lock_guard lock(mutex);
+    if (holder.empty() || cancelled()) return false;
+    if (now > refill) {
+      budget = std::min(burst, budget + std::chrono::duration<double>(now - refill).count() * 250'000'000.0);
+      refill = now;
     }
-    if (--refs == 0) {
-      holder.clear();
-    }
+    if (budget < bytes) return false;
+    budget -= bytes;
+    return true;
   }
 
   admission_t &

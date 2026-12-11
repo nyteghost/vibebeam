@@ -141,3 +141,59 @@ TEST(SpeedtestInternetGate, HolderReleasesOnDestruction) {
   }
   EXPECT_TRUE(gate.try_enter());
 }
+
+TEST(SpeedtestAdmission, OneProbeBoundedParallelTransfersAndOwnerOnlyCancellation) {
+  using namespace speedtest;
+  admission_t a;
+  EXPECT_EQ(a.try_begin(0, ""), admission_e::busy);
+  for (int i = 0; i < 4; ++i) EXPECT_EQ(a.try_begin(0, "a"), admission_e::ok);
+  EXPECT_EQ(a.try_begin(0, "a"), admission_e::busy);
+  EXPECT_EQ(a.try_begin(0, "a", leg_e::probe), admission_e::ok);
+  EXPECT_EQ(a.try_begin(0, "a", leg_e::probe), admission_e::busy);
+  a.cancel("b");
+  EXPECT_FALSE(a.cancelled());
+  a.cancel("a");
+  EXPECT_TRUE(a.cancelled());
+  EXPECT_FALSE(a.consume(1));
+  EXPECT_EQ(a.try_begin(0, "a", leg_e::upload), admission_e::busy);
+  for (int i = 0; i < 4; ++i) a.end("a");
+  EXPECT_EQ(a.try_begin(0, "b"), admission_e::busy);
+  a.end("a", leg_e::probe);
+  EXPECT_EQ(a.try_begin(0, "b"), admission_e::ok);
+  EXPECT_FALSE(a.cancelled());
+}
+
+TEST(SpeedtestAdmission, CrossConnectionCooldownRequestAndTrafficLimits) {
+  using namespace speedtest;
+  admission_t a;
+  const auto now = admission_t::clock::now();
+  EXPECT_EQ(a.try_begin(0, "a", leg_e::internet, now), admission_e::ok);
+  a.end("a", leg_e::internet);
+  EXPECT_EQ(a.try_begin(0, "b", leg_e::internet, now + 1s), admission_e::busy);
+  EXPECT_EQ(a.try_begin(0, "b", leg_e::internet, now + 31s), admission_e::ok);
+  EXPECT_TRUE(a.consume(64u << 20, now + 31s));
+  EXPECT_FALSE(a.consume(1, now + 31s));
+  EXPECT_TRUE(a.consume(250000, now + 31s + 1ms));
+  a.end("b", leg_e::internet);
+  for (int i = 0; i < 96; ++i) {
+    EXPECT_EQ(a.try_begin(0, "a", leg_e::down, now + 32s), admission_e::ok);
+    a.end("a");
+  }
+  EXPECT_EQ(a.try_begin(0, "b", leg_e::down, now + 32s), admission_e::busy);
+  EXPECT_EQ(a.try_begin(0, "b", leg_e::down, now + 33s), admission_e::ok);
+}
+
+TEST(SpeedtestAdmission, ConcurrentRequestsRespectGlobalSlots) {
+  using namespace speedtest;
+  admission_t a;
+  std::atomic<int> admitted {};
+  {
+    std::array<std::jthread, 24> clients;
+    for (auto &client : clients) {
+      client = std::jthread([&] {
+        if (a.try_begin(0, "a") == admission_e::ok) ++admitted;
+      });
+    }
+  }
+  EXPECT_EQ(admitted.load(), 4);
+}

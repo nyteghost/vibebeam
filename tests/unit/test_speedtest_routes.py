@@ -19,7 +19,7 @@ source = (Path(sys.argv[1]).resolve() / "src/nvhttp.cpp").read_text()
 
 assert 'https_server.resource["^/actions/speedtest/down$"]["GET"] = speedTestDown;' in source
 assert 'https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;' in source
-assert 'https_server.resource["^/actions/speedtest/internet$"]["GET"] = speedTestInternet;' in source
+assert 'https_server.resource["^/actions/speedtest/internet$"]["GET"] = [&speedtest_worker]' in source
 
 down = method(source, "void speedTestDown(")
 up = method(source, "void speedTestUp(")
@@ -37,7 +37,7 @@ for name, body in (("speedTestDown", down), ("speedTestUp", up)):
 
 internet = method(source, "void speedTestInternet(")
 assert "begin_speed_test(" in internet, "speedTestInternet skips begin_speed_test"
-assert "std::thread" in internet
+assert "std::jthread" in internet
 assert "run_internet_test(" in internet
 
 # Reject an oversized upload before it can take the admission slot, and before the body is read.
@@ -48,3 +48,19 @@ assert "request->content.string(" not in up
 
 assert '"Content-Length"' in down
 assert "response->send(" in method(source, "void sendSpeedTestChunk(")
+
+assert 'https_server.resource["^/actions/speedtest/cancel$"]["POST"] = speedTestCancel;' in source
+assert 'http_server.resource["^/actions/speedtest/' not in source
+cancel = method(source, "void speedTestCancel(")
+assert "get_verified_cert(request)" in cancel and "PERM::_allow_view" in cancel
+assert "speedtest::admission().cancel(client->uuid)" in cancel
+assert "parse_query_string" not in cancel
+assert "speedtest_worker.join()" in source
+assert "CURLOPT_SSL_VERIFYPEER, 1L" in source
+assert "CURLOPT_SSL_VERIFYHOST, 2L" in source
+assert "CURLOPT_FOLLOWLOCATION, 0L" in source
+assert "CURLOPT_MAX_SEND_SPEED_LARGE" in source and "CURLOPT_MAX_RECV_SPEED_LARGE" in source
+report = method(source, "void getStreamingCheck(")
+assert "stream_check::authorized(" in report
+assert "stream::video_observation(client->uuid)" in report
+assert "parse_query_string" not in report

@@ -32,21 +32,30 @@ namespace speedtest {
     streaming
   };
 
-  /**
-   * @brief Allows a speed test for one client at a time, and never while a stream is active.
-   */
+  enum class leg_e : std::size_t { down, probe, upload, internet };
+
+  // One identity, four parallel downloads plus a single 1-byte latency sample.
+  // Keep counters host-wide so opening new TLS connections cannot reset limits.
   class admission_t {
   public:
-    admission_e
-    try_begin(std::size_t active_sessions, const std::string &client_id);
-
-    void
-    end(const std::string &client_id);
+    using clock = std::chrono::steady_clock;
+    admission_e try_begin(std::size_t active_sessions, const std::string &client_id,
+                          leg_e leg = leg_e::down, clock::time_point now = clock::now());
+    void end(const std::string &client_id, leg_e leg = leg_e::down);
+    void cancel(std::string_view client_id);
+    bool cancelled() const { return stopping.load(std::memory_order_relaxed); }
+    bool consume(std::size_t bytes, clock::time_point now = clock::now());
 
   private:
     std::mutex mutex;
     std::string holder;
-    std::size_t refs = 0;
+    std::array<unsigned, 4> active {};
+    std::atomic<bool> stopping {false};
+    clock::time_point next_internet {}, refill {}, request_window {};
+    unsigned requests {};
+    // Direct transfers: 2 Gbit/s aggregate, with room for four 8 MiB upload completions.
+    static constexpr double burst = 64 * 1024 * 1024;
+    double budget = burst;
   };
 
   /**
