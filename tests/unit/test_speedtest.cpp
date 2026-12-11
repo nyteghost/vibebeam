@@ -122,3 +122,22 @@ TEST(SpeedtestInternet, TransferThatThrowsAfterBytesHasNoRate) {
   EXPECT_NE(result.error.find("download: HTTP 403"), std::string::npos);
   EXPECT_TRUE(result.up_mbps.has_value());
 }
+
+TEST(SpeedtestInternetGate, AllowsOneHolderAtATime) {
+  speedtest::internet_gate_t gate;
+  EXPECT_TRUE(gate.try_enter());
+  EXPECT_FALSE(gate.try_enter());
+  gate.leave();
+  EXPECT_TRUE(gate.try_enter());
+}
+
+TEST(SpeedtestInternetGate, HolderReleasesOnDestruction) {
+  speedtest::internet_gate_t gate;
+  {
+    speedtest::internet_gate_holder_t holder {gate};
+    EXPECT_TRUE(holder.entered());
+    speedtest::internet_gate_holder_t second {gate};
+    EXPECT_FALSE(second.entered());
+  }
+  EXPECT_TRUE(gate.try_enter());
+}

@@ -7510,26 +7510,33 @@ launch_session->exact_target_hold.reset();
      * @param what Short label for the permission log.
      * @return The held slot (released when the last owner is destroyed), or nullptr after the refusal was written.
      */
+    /** @brief Write a refusal and log it (one info line) with the client name and the reason. */
+    void refuse_speed_test(const resp_https_t &response, SimpleWeb::StatusCode status, std::string_view what, const verified_client_t &client, std::string_view reason) {
+      BOOST_LOG(info) << "[speedtest] "sv << what << " refused for ["sv << (client ? client->name : "unknown"s) << "]: "sv << reason;
+      response->write(status);
+      response->close_connection_after_response = true;
+    }
+
     std::shared_ptr<speedtest_slot_t> begin_speed_test(const resp_https_t &response, const req_https_t &request, std::string_view what) {
       const auto client = get_verified_cert(request);
       if (!has_client_perm(client, PERM::_allow_view)) {
         log_permission_denied(what, "View"sv, client);
-        response->write(SimpleWeb::StatusCode::client_error_forbidden);
-        response->close_connection_after_response = true;
+        refuse_speed_test(response, SimpleWeb::StatusCode::client_error_forbidden, what, client, "403 no View permission"sv);
         return nullptr;
       }
       std::string client_id = client->uuid.empty() ? client->name : client->uuid;
       if (client_id.empty()) {
-        response->write(SimpleWeb::StatusCode::client_error_forbidden);
-        response->close_connection_after_response = true;
+        refuse_speed_test(response, SimpleWeb::StatusCode::client_error_forbidden, what, client, "403 client has no identity"sv);
         return nullptr;
       }
       const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id);
       if (admission != speedtest::admission_e::ok) {
-        response->write(admission == speedtest::admission_e::streaming ?
-                          SimpleWeb::StatusCode::client_error_conflict :
-                          SimpleWeb::StatusCode::client_error_too_many_requests);
-        response->close_connection_after_response = true;
+        if (admission == speedtest::admission_e::streaming) {
+          refuse_speed_test(response, SimpleWeb::StatusCode::client_error_conflict, what, client, "409 a stream is active"sv);
+        }
+        else {
+          refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, what, client, "429 another client is running a speed test"sv);
+        }
         return nullptr;
       }
       return std::make_shared<speedtest_slot_t>(std::move(client_id), client->name);
@@ -7594,56 +7601,137 @@ launch_session->exact_target_hold.reset();
       return std::chrono::steady_clock::now() >= static_cast<speedtest_curl_state_t *>(userdata)->deadline ? 1 : 0;
     }
 
+    constexpr int speedtest_connections = 4;
+
+    /** @brief One easy handle per connection, driven together by a multi handle on the calling thread. */
+    struct speedtest_curl_conn_t {
+      std::unique_ptr<CURL, curl_handle_deleter_t> curl;
+      speedtest_curl_state_t state;
+      bool added = false;
+      bool done = false;
+    };
+
+    struct speedtest_curl_set_t {
+      CURLM *multi = nullptr;
+      curl_slist *headers = nullptr;
+      std::vector<std::unique_ptr<speedtest_curl_conn_t>> conns;
+
+      speedtest_curl_set_t() = default;
+      speedtest_curl_set_t(const speedtest_curl_set_t &) = delete;
+      speedtest_curl_set_t &operator=(const speedtest_curl_set_t &) = delete;
+      ~speedtest_curl_set_t() {
+        for (auto &conn : conns) {
+          if (conn->added) curl_multi_remove_handle(multi, conn->curl.get());
+          conn->curl.reset();
+        }
+        if (multi) curl_multi_cleanup(multi);
+        if (headers) curl_slist_free_all(headers);
+      }
+    };
+
     /**
      * @brief Real transfer against Cloudflare's speed endpoints, repeated until the deadline. Download counts
      * received bytes; upload POSTs the shared payload through a read callback. No user data is sent.
-     * Throws on a connection or HTTP failure.
+     * Runs speedtest_connections parallel connections (matching the client's own legs) with curl_multi on the
+     * calling thread, so the rate meter stays single-threaded. Throws on a connection or HTTP failure.
      */
     speedtest::transfer_fn curl_speedtest_transfer() {
       return [](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
-        const std::unique_ptr<CURL, curl_handle_deleter_t> curl {curl_easy_init()};
-        if (!curl) {
-          throw std::runtime_error("could not create curl handle");
+        speedtest_curl_set_t set;
+        set.multi = curl_multi_init();
+        if (!set.multi) {
+          throw std::runtime_error("could not create curl multi handle");
         }
-        speedtest_curl_state_t state {deadline, &on_bytes, curl.get()};
-        http::configure_curl_tls(curl.get());
-        curl_easy_setopt(curl.get(), CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
-        curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Vibebeam-speedtest");
-        curl_easy_setopt(curl.get(), CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
-        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
-        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
-        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, speedtest_xferinfo_cb);
-        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &state);
         if (upload) {
-          curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, speedtest_discard_cb);
-          curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
-          curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(speedtest_request_bytes));
-          curl_easy_setopt(curl.get(), CURLOPT_READFUNCTION, speedtest_read_cb);
-          curl_easy_setopt(curl.get(), CURLOPT_READDATA, &state);
+          // No 100-continue round trip before the body.
+          set.headers = curl_slist_append(nullptr, "Expect:");
         }
-        else {
-          curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, speedtest_write_cb);
-          curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &state);
+        for (int i = 0; i < speedtest_connections; ++i) {
+          auto conn = std::make_unique<speedtest_curl_conn_t>();
+          conn->curl.reset(curl_easy_init());
+          if (!conn->curl) {
+            throw std::runtime_error("could not create curl handle");
+          }
+          CURL *curl = conn->curl.get();
+          conn->state = speedtest_curl_state_t {deadline, &on_bytes, curl};
+          http::configure_curl_tls(curl);
+          curl_easy_setopt(curl, CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
+          curl_easy_setopt(curl, CURLOPT_USERAGENT, "Vibebeam-speedtest");
+          curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+          curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+          curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+          curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+          curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, speedtest_xferinfo_cb);
+          curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &conn->state);
+          if (upload) {
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, speedtest_discard_cb);
+            curl_easy_setopt(curl, CURLOPT_POST, 1L);
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(speedtest_request_bytes));
+            curl_easy_setopt(curl, CURLOPT_READFUNCTION, speedtest_read_cb);
+            curl_easy_setopt(curl, CURLOPT_READDATA, &conn->state);
+            curl_easy_setopt(curl, CURLOPT_HTTPHEADER, set.headers);
+          }
+          else {
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, speedtest_write_cb);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &conn->state);
+          }
+          set.conns.push_back(std::move(conn));
         }
 
-        while (std::chrono::steady_clock::now() < deadline) {
-          state.upload_remaining = speedtest_request_bytes;
+        // (Re)start one request on a connection; the handle keeps its connection across requests.
+        const auto start_request = [&](speedtest_curl_conn_t &conn) {
+          conn.state.upload_remaining = speedtest_request_bytes;
           // Backstop a few seconds past the deadline in case the progress callback is starved.
           const auto seconds_left = std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now()).count();
-          curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, static_cast<long>(seconds_left + 4));
-          const CURLcode code = curl_easy_perform(curl.get());
-          // Stopping at the deadline is how every transfer normally ends.
-          if (code == CURLE_ABORTED_BY_CALLBACK) {
-            return;
+          curl_easy_setopt(conn.curl.get(), CURLOPT_TIMEOUT, static_cast<long>(std::max<long long>(seconds_left, 0) + 4));
+          if (curl_multi_add_handle(set.multi, conn.curl.get()) != CURLM_OK) {
+            throw std::runtime_error("could not start transfer");
           }
-          long http_status = 0;
-          curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_status);
-          if (http_status >= 400) {
-            throw std::runtime_error("HTTP " + std::to_string(http_status));
+          conn.added = true;
+        };
+        for (auto &conn : set.conns) start_request(*conn);
+
+        std::size_t remaining = set.conns.size();
+        while (remaining > 0) {
+          int running = 0;
+          if (const auto mcode = curl_multi_perform(set.multi, &running); mcode != CURLM_OK) {
+            throw std::runtime_error(curl_multi_strerror(mcode));
           }
-          if (code != CURLE_OK) {
-            throw std::runtime_error(curl_easy_strerror(code));
+          int queued = 0;
+          while (CURLMsg *msg = curl_multi_info_read(set.multi, &queued)) {
+            if (msg->msg != CURLMSG_DONE) continue;
+            auto it = std::find_if(set.conns.begin(), set.conns.end(), [&](const auto &c) { return c->curl.get() == msg->easy_handle; });
+            if (it == set.conns.end()) continue;
+            auto &conn = **it;
+            const CURLcode code = msg->data.result;
+            curl_multi_remove_handle(set.multi, conn.curl.get());
+            conn.added = false;
+            // Stopping at the deadline is how every transfer normally ends.
+            if (code == CURLE_ABORTED_BY_CALLBACK) {
+              conn.done = true;
+              --remaining;
+              continue;
+            }
+            long http_status = 0;
+            curl_easy_getinfo(conn.curl.get(), CURLINFO_RESPONSE_CODE, &http_status);
+            if (http_status >= 400) {
+              throw std::runtime_error("HTTP " + std::to_string(http_status));
+            }
+            if (code != CURLE_OK) {
+              throw std::runtime_error(curl_easy_strerror(code));
+            }
+            if (std::chrono::steady_clock::now() < deadline) {
+              start_request(conn);
+            }
+            else {
+              conn.done = true;
+              --remaining;
+            }
+          }
+          if (remaining > 0) {
+            if (const auto mcode = curl_multi_poll(set.multi, nullptr, 0, 100, nullptr); mcode != CURLM_OK) {
+              throw std::runtime_error(curl_multi_strerror(mcode));
+            }
           }
         }
       };
@@ -7658,14 +7746,13 @@ launch_session->exact_target_hold.reset();
 
     const auto bytes = speedtest::parse_down_bytes(get_arg(request->parse_query_string(), "bytes", ""));
     if (!bytes) {
-      response->write(SimpleWeb::StatusCode::client_error_bad_request);
-      response->close_connection_after_response = true;
+      refuse_speed_test(response, SimpleWeb::StatusCode::client_error_bad_request, "Speed Test Down"sv, get_verified_cert(request), "400 missing or invalid bytes"sv);
       return;
     }
 
     auto slot = begin_speed_test(response, request, "Speed Test Down"sv);
     if (!slot) return;
-    BOOST_LOG(info) << "[speedtest] down for ["sv << slot->client_name << "]: "sv << *bytes << " bytes"sv;
+    BOOST_LOG(debug) << "[speedtest] down for ["sv << slot->client_name << "]: "sv << *bytes << " bytes"sv;
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/octet-stream");
     headers.emplace("Content-Length", std::to_string(*bytes));
@@ -7687,14 +7774,13 @@ launch_session->exact_target_hold.reset();
     // admission only refuses uploads that arrive during another client's test or a stream.
     // An oversize body is refused first so it never takes the slot.
     if (request->content.size() > speedtest::up_max_bytes) {
-      response->write(SimpleWeb::StatusCode::client_error_payload_too_large);
-      response->close_connection_after_response = true;
+      refuse_speed_test(response, SimpleWeb::StatusCode::client_error_payload_too_large, "Speed Test Up"sv, get_verified_cert(request), "413 body exceeds the upload limit"sv);
       return;
     }
     const auto slot = begin_speed_test(response, request, "Speed Test Up"sv);
     if (!slot) return;
     const std::size_t content_size = request->content.size();
-    BOOST_LOG(info) << "[speedtest] up for ["sv << slot->client_name << "]: "sv << content_size << " bytes"sv;
+    BOOST_LOG(debug) << "[speedtest] up for ["sv << slot->client_name << "]: "sv << content_size << " bytes"sv;
 
     SimpleWeb::CaseInsensitiveMultimap headers;
     headers.emplace("Content-Type", "application/json; charset=utf-8");
@@ -7714,7 +7800,13 @@ launch_session->exact_target_hold.reset();
 
     auto slot = begin_speed_test(response, request, "Speed Test Internet"sv);
     if (!slot) return;
-    std::thread([response, slot = std::move(slot)]() mutable {
+    // One internet test at a time on the host, whichever client asks: each one runs a 12 s Cloudflare test.
+    auto gate = std::make_shared<speedtest::internet_gate_holder_t>(speedtest::internet_gate());
+    if (!gate->entered()) {
+      refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, "Speed Test Internet"sv, get_verified_cert(request), "429 an internet test is already running"sv);
+      return;
+    }
+    std::thread([response, slot = std::move(slot), gate = std::move(gate)]() mutable {
       // Nothing may escape this thread (std::terminate), and the slot is released on every path.
       try {
         const auto result = speedtest::run_internet_test(curl_speedtest_transfer());
@@ -7746,6 +7838,7 @@ launch_session->exact_target_hold.reset();
         BOOST_LOG(warning) << "[speedtest] internet test failed: unknown error"sv;
       }
       slot.reset();
+      gate.reset();
     }).detach();
   }
 

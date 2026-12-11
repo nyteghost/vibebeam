@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -53,6 +54,56 @@ namespace speedtest {
    */
   admission_t &
   admission();
+
+  /**
+   * @brief Host-wide exclusive guard for the internet test: one at a time, whichever client asks.
+   */
+  class internet_gate_t {
+  public:
+    bool
+    try_enter() {
+      bool expected = false;
+      return busy.compare_exchange_strong(expected, true);
+    }
+
+    void
+    leave() {
+      busy = false;
+    }
+
+  private:
+    std::atomic<bool> busy {false};
+  };
+
+  /**
+   * @brief Process-wide internet-test gate.
+   */
+  internet_gate_t &
+  internet_gate();
+
+  /**
+   * @brief RAII holder: tries to enter in the constructor and leaves in the destructor if it did.
+   */
+  class internet_gate_holder_t {
+  public:
+    explicit internet_gate_holder_t(internet_gate_t &gate):
+        gate {&gate},
+        held {gate.try_enter()} {}
+    internet_gate_holder_t(const internet_gate_holder_t &) = delete;
+    internet_gate_holder_t &operator=(const internet_gate_holder_t &) = delete;
+    ~internet_gate_holder_t() {
+      if (held) gate->leave();
+    }
+
+    bool
+    entered() const {
+      return held;
+    }
+
+  private:
+    internet_gate_t *gate;
+    bool held;
+  };
 
   /**
    * @brief Measures throughput, ignoring bytes received during a warm-up period.

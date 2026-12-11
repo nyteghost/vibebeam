@@ -65,6 +65,12 @@ namespace speedtest {
     return instance;
   }
 
+  internet_gate_t &
+  internet_gate() {
+    static internet_gate_t instance;
+    return instance;
+  }
+
   rate_meter_t::rate_meter_t(std::chrono::steady_clock::time_point start, std::chrono::milliseconds warmup):
       start {start},
       measure_start {start + warmup} {}
