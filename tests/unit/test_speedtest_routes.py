@@ -22,18 +22,22 @@ assert 'https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;'
 
 down = method(source, "void speedTestDown(")
 up = method(source, "void speedTestUp(")
+helper = method(source, "begin_speed_test(const resp_https_t")
+for needle in (
+    "has_client_perm(",
+    "PERM::_allow_view",
+    "speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(),",
+    "client_error_conflict",
+    "client_error_too_many_requests",
+):
+    assert needle in helper, f"begin_speed_test lacks {needle}"
 for name, body in (("speedTestDown", down), ("speedTestUp", up)):
-    for needle in (
-        "has_client_perm(",
-        "PERM::_allow_view",
-        "speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(),",
-        "client_error_conflict",
-        "client_error_too_many_requests",
-    ):
-        assert needle in body, f"{name} lacks {needle}"
+    assert "begin_speed_test(" in body, f"{name} skips begin_speed_test"
 
-# Reject an oversized upload before the body is read.
+# Reject an oversized upload before it can take the admission slot, and before the body is read.
+assert "client_error_payload_too_large" in up
 assert "request->content.size() > speedtest::up_max_bytes" in up
+assert up.index("request->content.size() > speedtest::up_max_bytes") < up.index("begin_speed_test(")
 assert "request->content.string(" not in up
 
 assert '"Content-Length"' in down
