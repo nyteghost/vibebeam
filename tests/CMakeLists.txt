@@ -481,6 +481,16 @@ sunshine_add_test_target(
 )
 
 sunshine_add_test_target(
+    NAME test_fast_speedtest
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_speedtest.cpp"
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/speedtest.cpp"
+    LINK_LIBRARIES GTest::gtest
+)
+
+sunshine_add_test_target(
     NAME test_fast_mic_protocol
     CATEGORY fast
     TEST_SOURCES

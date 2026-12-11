@@ -1,0 +1,81 @@
+/**
+ * @file src/speedtest.h
+ * @brief Speed-test helpers: request parsing, admission control, rate metering and payload.
+ */
+#pragma once
+
+#include <array>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace speedtest {
+  constexpr std::uint64_t down_max_bytes = 256ull << 20;
+  constexpr std::uint64_t up_max_bytes = 16ull << 20;
+
+  /**
+   * @brief Parse a requested download size in bytes.
+   * @return nullopt for empty, non-numeric, zero or negative input; values above down_max_bytes are capped.
+   */
+  std::optional<std::uint64_t>
+  parse_down_bytes(std::string_view arg);
+
+  enum class admission_e {
+    ok,
+    busy,
+    streaming
+  };
+
+  /**
+   * @brief Allows a speed test for one client at a time, and never while a stream is active.
+   */
+  class admission_t {
+  public:
+    admission_e
+    try_begin(std::size_t active_sessions, const std::string &client_id);
+
+    void
+    end(const std::string &client_id);
+
+  private:
+    std::mutex mutex;
+    std::string holder;
+    std::size_t refs = 0;
+  };
+
+  /**
+   * @brief Process-wide admission instance.
+   */
+  admission_t &
+  admission();
+
+  /**
+   * @brief Measures throughput, ignoring bytes received during a warm-up period.
+   */
+  class rate_meter_t {
+  public:
+    rate_meter_t(std::chrono::steady_clock::time_point start, std::chrono::milliseconds warmup);
+
+    void
+    add(std::uint64_t bytes, std::chrono::steady_clock::time_point now);
+
+    std::optional<double>
+    mbps(std::chrono::steady_clock::time_point now) const;
+
+  private:
+    std::chrono::steady_clock::time_point start;
+    std::chrono::steady_clock::time_point measure_start;
+    std::uint64_t warm_bytes = 0;
+    std::uint64_t measured_bytes = 0;
+  };
+
+  /**
+   * @brief Incompressible random payload, generated once.
+   */
+  const std::array<char, 64 * 1024> &
+  payload();
+}  // namespace speedtest

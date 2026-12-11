@@ -1,0 +1,116 @@
+/**
+ * @file src/speedtest.cpp
+ * @brief Speed-test helpers: request parsing, admission control, rate metering and payload.
+ */
+#include "speedtest.h"
+
+#include <algorithm>
+#include <charconv>
+#include <random>
+
+namespace speedtest {
+  std::optional<std::uint64_t>
+  parse_down_bytes(std::string_view arg) {
+    if (arg.empty()) {
+      return std::nullopt;
+    }
+    // Digits only: rejects signs, whitespace and other garbage.
+    if (!std::all_of(arg.begin(), arg.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+      return std::nullopt;
+    }
+    std::uint64_t value = 0;
+    auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), value);
+    if (ec == std::errc::result_out_of_range) {
+      return down_max_bytes;
+    }
+    if (ec != std::errc() || value == 0) {
+      return std::nullopt;
+    }
+    return std::min(value, down_max_bytes);
+  }
+
+  admission_e
+  admission_t::try_begin(std::size_t active_sessions, const std::string &client_id) {
+    if (active_sessions > 0) {
+      return admission_e::streaming;
+    }
+    std::lock_guard lock(mutex);
+    if (refs == 0) {
+      holder = client_id;
+      refs = 1;
+      return admission_e::ok;
+    }
+    if (holder == client_id) {
+      ++refs;
+      return admission_e::ok;
+    }
+    return admission_e::busy;
+  }
+
+  void
+  admission_t::end(const std::string &client_id) {
+    std::lock_guard lock(mutex);
+    if (refs == 0 || holder != client_id) {
+      return;
+    }
+    if (--refs == 0) {
+      holder.clear();
+    }
+  }
+
+  admission_t &
+  admission() {
+    static admission_t instance;
+    return instance;
+  }
+
+  rate_meter_t::rate_meter_t(std::chrono::steady_clock::time_point start, std::chrono::milliseconds warmup):
+      start {start},
+      measure_start {start + warmup} {}
+
+  void
+  rate_meter_t::add(std::uint64_t bytes, std::chrono::steady_clock::time_point now) {
+    if (now >= measure_start) {
+      measured_bytes += bytes;
+    }
+    else {
+      warm_bytes += bytes;
+    }
+  }
+
+  std::optional<double>
+  rate_meter_t::mbps(std::chrono::steady_clock::time_point now) const {
+    std::uint64_t bytes;
+    std::chrono::steady_clock::time_point from;
+    if (measured_bytes > 0) {
+      bytes = measured_bytes;
+      from = measure_start;
+    }
+    else if (warm_bytes > 0) {
+      bytes = warm_bytes;
+      from = start;
+    }
+    else {
+      return std::nullopt;
+    }
+    const std::chrono::duration<double> window = now - from;
+    if (window.count() <= 0.0) {
+      return std::nullopt;
+    }
+    return static_cast<double>(bytes) * 8.0 / window.count() / 1e6;
+  }
+
+  const std::array<char, 64 * 1024> &
+  payload() {
+    static const std::array<char, 64 * 1024> data = [] {
+      std::array<char, 64 * 1024> buf {};
+      std::mt19937_64 rng {0x5eed5eedULL};
+      for (std::size_t i = 0; i < buf.size(); i += sizeof(std::uint64_t)) {
+        const std::uint64_t v = rng();
+        std::copy_n(reinterpret_cast<const char *>(&v), sizeof(v), buf.begin() + i);
+      }
+      return buf;
+    }();
+    return data;
+  }
+}  // namespace speedtest
