@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -72,6 +73,25 @@ namespace speedtest {
     std::uint64_t warm_bytes = 0;
     std::uint64_t measured_bytes = 0;
   };
+
+  struct internet_result_t {
+    std::optional<double> up_mbps;
+    std::optional<double> down_mbps;
+    std::string error;
+  };
+
+  /**
+   * @brief Moves bytes in one direction until the deadline, reporting each chunk through on_bytes.
+   * May throw; the caller treats that as a failed direction.
+   */
+  using transfer_fn = std::function<void(bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes)>;
+
+  /**
+   * @brief Measure download then upload through transfer, each for per_direction, ignoring a 1 s warm-up.
+   * A direction that moved no bytes or threw leaves its rate empty and is named in error.
+   */
+  internet_result_t
+  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction = std::chrono::seconds(6));
 
   /**
    * @brief Incompressible random payload, generated once.

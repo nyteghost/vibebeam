@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <stdexcept>
+#include <thread>
 
 using namespace std::chrono_literals;
 
@@ -78,4 +80,32 @@ TEST(SpeedtestRate, RateMeterNoBytes) {
 TEST(SpeedtestPayload, PayloadIsNotZeros) {
   const auto &p = speedtest::payload();
   EXPECT_LT(std::count(p.begin(), p.end(), 0), 1024);
+}
+
+TEST(SpeedtestInternet, InternetTestUsesFakeTransfer) {
+  const speedtest::transfer_fn fake = [](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
+    if (upload) {
+      return;
+    }
+    std::this_thread::sleep_for(1100ms);
+    on_bytes(12'000'000);
+    std::this_thread::sleep_until(deadline);
+  };
+  const auto result = speedtest::run_internet_test(fake, 2s);
+  ASSERT_TRUE(result.down_mbps.has_value());
+  EXPECT_NEAR(*result.down_mbps, 96.0, 96.0 * 0.15);
+  EXPECT_EQ(result.up_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("upload"), std::string::npos);
+  EXPECT_EQ(result.error.find("download"), std::string::npos);
+}
+
+TEST(SpeedtestInternet, ThrowingTransferIsReportedNotPropagated) {
+  const speedtest::transfer_fn fake = [](bool, std::chrono::steady_clock::time_point, const std::function<void(std::uint64_t)> &) {
+    throw std::runtime_error("boom");
+  };
+  const auto result = speedtest::run_internet_test(fake, 1s);
+  EXPECT_EQ(result.down_mbps, std::nullopt);
+  EXPECT_EQ(result.up_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("download"), std::string::npos);
+  EXPECT_NE(result.error.find("upload"), std::string::npos);
 }

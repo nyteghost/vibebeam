@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <exception>
 #include <random>
 
 namespace speedtest {
@@ -98,6 +99,39 @@ namespace speedtest {
       return std::nullopt;
     }
     return static_cast<double>(bytes) * 8.0 / window.count() / 1e6;
+  }
+
+  internet_result_t
+  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction) {
+    internet_result_t result;
+    const auto measure = [&](bool upload) -> std::optional<double> {
+      const char *label = upload ? "upload" : "download";
+      const auto start = std::chrono::steady_clock::now();
+      rate_meter_t meter {start, std::chrono::seconds(1)};
+      std::string failure;
+      try {
+        transfer(upload, start + per_direction, [&](std::uint64_t bytes) {
+          meter.add(bytes, std::chrono::steady_clock::now());
+        });
+      }
+      catch (const std::exception &e) {
+        failure = e.what();
+      }
+      catch (...) {
+        failure = "unknown error";
+      }
+      const auto rate = meter.mbps(std::chrono::steady_clock::now());
+      if (!rate || !failure.empty()) {
+        if (!result.error.empty()) {
+          result.error += "; ";
+        }
+        result.error += std::string(label) + ": " + (failure.empty() ? "no data received" : failure);
+      }
+      return rate;
+    };
+    result.down_mbps = measure(false);
+    result.up_mbps = measure(true);
+    return result;
   }
 
   const std::array<char, 64 * 1024> &

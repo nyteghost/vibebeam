@@ -38,6 +38,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <type_traits>
@@ -7486,8 +7487,8 @@ launch_session->exact_target_hold.reset();
     class speedtest_slot_t {
     public:
       speedtest_slot_t(std::string client_id, std::string client_name):
-          client_id {std::move(client_id)},
-          client_name {std::move(client_name)} {}
+          client_name {std::move(client_name)},
+          client_id {std::move(client_id)} {}
       speedtest_slot_t(const speedtest_slot_t &) = delete;
       speedtest_slot_t &operator=(const speedtest_slot_t &) = delete;
       ~speedtest_slot_t() { speedtest::admission().end(client_id); }
@@ -7546,6 +7547,99 @@ launch_session->exact_target_hold.reset();
         });
       }
     }
+
+    struct curl_handle_deleter_t {
+      void operator()(CURL *curl) const { curl_easy_cleanup(curl); }
+    };
+
+    // Cloudflare refuses a download of 100 MB or more (403) and an upload declared near 1 GB (413), so each
+    // request moves 25 MB and the transfer repeats on one connection until the deadline.
+    constexpr std::uint64_t speedtest_request_bytes = 25'000'000;
+
+    struct speedtest_curl_state_t {
+      std::chrono::steady_clock::time_point deadline;
+      const std::function<void(std::uint64_t)> *on_bytes;
+      std::uint64_t upload_remaining = 0;
+    };
+
+    std::size_t speedtest_write_cb(char *, std::size_t size, std::size_t nmemb, void *userdata) {
+      const auto count = size * nmemb;
+      (*static_cast<speedtest_curl_state_t *>(userdata)->on_bytes)(count);
+      return count;
+    }
+
+    std::size_t speedtest_read_cb(char *buffer, std::size_t size, std::size_t nitems, void *userdata) {
+      auto &state = *static_cast<speedtest_curl_state_t *>(userdata);
+      const auto &chunk = speedtest::payload();
+      const auto count = static_cast<std::size_t>(std::min<std::uint64_t>({size * nitems, chunk.size(), state.upload_remaining}));
+      std::copy_n(chunk.data(), count, buffer);
+      state.upload_remaining -= count;
+      (*state.on_bytes)(count);
+      return count;
+    }
+
+    std::size_t speedtest_discard_cb(char *, std::size_t size, std::size_t nmemb, void *) {
+      return size * nmemb;
+    }
+
+    int speedtest_xferinfo_cb(void *userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+      return std::chrono::steady_clock::now() >= static_cast<speedtest_curl_state_t *>(userdata)->deadline ? 1 : 0;
+    }
+
+    /**
+     * @brief Real transfer against Cloudflare's speed endpoints, repeated until the deadline. Download counts
+     * received bytes; upload POSTs the shared payload through a read callback. No user data is sent.
+     * Throws on a connection or HTTP failure.
+     */
+    speedtest::transfer_fn curl_speedtest_transfer() {
+      return [](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
+        const std::unique_ptr<CURL, curl_handle_deleter_t> curl {curl_easy_init()};
+        if (!curl) {
+          throw std::runtime_error("could not create curl handle");
+        }
+        speedtest_curl_state_t state {deadline, &on_bytes};
+        http::configure_curl_tls(curl.get());
+        curl_easy_setopt(curl.get(), CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
+        curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Vibebeam-speedtest");
+        curl_easy_setopt(curl.get(), CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
+        curl_easy_setopt(curl.get(), CURLOPT_CONNECTTIMEOUT, 5L);
+        curl_easy_setopt(curl.get(), CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFOFUNCTION, speedtest_xferinfo_cb);
+        curl_easy_setopt(curl.get(), CURLOPT_XFERINFODATA, &state);
+        if (upload) {
+          curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, speedtest_discard_cb);
+          curl_easy_setopt(curl.get(), CURLOPT_POST, 1L);
+          curl_easy_setopt(curl.get(), CURLOPT_POSTFIELDSIZE_LARGE, static_cast<curl_off_t>(speedtest_request_bytes));
+          curl_easy_setopt(curl.get(), CURLOPT_READFUNCTION, speedtest_read_cb);
+          curl_easy_setopt(curl.get(), CURLOPT_READDATA, &state);
+        }
+        else {
+          curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, speedtest_write_cb);
+          curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &state);
+        }
+
+        while (std::chrono::steady_clock::now() < deadline) {
+          state.upload_remaining = speedtest_request_bytes;
+          // Backstop a few seconds past the deadline in case the progress callback is starved.
+          const auto seconds_left = std::chrono::duration_cast<std::chrono::seconds>(deadline - std::chrono::steady_clock::now()).count();
+          curl_easy_setopt(curl.get(), CURLOPT_TIMEOUT, static_cast<long>(seconds_left + 4));
+          const CURLcode code = curl_easy_perform(curl.get());
+          // Stopping at the deadline is how every transfer normally ends.
+          if (code == CURLE_ABORTED_BY_CALLBACK) {
+            return;
+          }
+          if (code != CURLE_OK) {
+            throw std::runtime_error(curl_easy_strerror(code));
+          }
+          long http_status = 0;
+          curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_status);
+          if (http_status >= 400) {
+            throw std::runtime_error("HTTP " + std::to_string(http_status));
+          }
+        }
+      };
+    }
   }  // namespace
 
   /**
@@ -7599,6 +7693,37 @@ launch_session->exact_target_hold.reset();
     headers.emplace("Cache-Control", "no-store");
     response->write(SimpleWeb::StatusCode::success_ok, "{\"bytes\":" + std::to_string(content_size) + "}", headers);
     response->close_connection_after_response = true;
+  }
+
+  /**
+   * Speed-test internet: GET /actions/speedtest/internet. The host measures its own download and upload
+   * against Cloudflare and returns {"up_mbps", "down_mbps", "error"}; a missing measurement is null.
+   * The test takes ~12 s, so it runs on its own thread and writes the response from there (as the
+   * config-HTTP event stream does); the admission slot is released after that write.
+   */
+  void speedTestInternet(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    auto slot = begin_speed_test(response, request, "Speed Test Internet"sv);
+    if (!slot) return;
+    std::thread([response, slot = std::move(slot)]() mutable {
+      const auto result = speedtest::run_internet_test(curl_speedtest_transfer());
+      BOOST_LOG(info) << "[speedtest] internet for ["sv << slot->client_name << "]: down "sv
+                      << (result.down_mbps ? std::format("{:.1f} Mbps"sv, *result.down_mbps) : "n/a"s) << ", up "sv
+                      << (result.up_mbps ? std::format("{:.1f} Mbps"sv, *result.up_mbps) : "n/a"s)
+                      << (result.error.empty() ? ""s : ", error: "s + result.error);
+      const auto number = [](const std::optional<double> &value) { return value ? nlohmann::json(*value) : nlohmann::json(nullptr); };
+      nlohmann::json body;
+      body["up_mbps"] = number(result.up_mbps);
+      body["down_mbps"] = number(result.down_mbps);
+      body["error"] = result.error;
+      SimpleWeb::CaseInsensitiveMultimap headers;
+      headers.emplace("Content-Type", "application/json; charset=utf-8");
+      headers.emplace("Cache-Control", "no-store");
+      response->close_connection_after_response = true;
+      response->write(SimpleWeb::StatusCode::success_ok, body.dump(), headers);
+      slot.reset();
+    }).detach();
   }
 
   /**
@@ -8420,6 +8545,7 @@ launch_session->exact_target_hold.reset();
     https_server.resource["^/actions/upload$"]["POST"] = uploadFile;
     https_server.resource["^/actions/speedtest/down$"]["GET"] = speedTestDown;
     https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;
+    https_server.resource["^/actions/speedtest/internet$"]["GET"] = speedTestInternet;
 #if defined(__linux__)
     https_server.resource["^/actions/files$"]["GET"] = listHostFiles;
     https_server.resource["^/actions/download$"]["GET"] = downloadHostFile;
