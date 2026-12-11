@@ -106,3 +106,33 @@ TEST(StreamingCheck, CaptureRejectsInactiveStaleAndMalformedObservations) {
   EXPECT_FALSE(report.contains("logs"));
   EXPECT_FALSE(report.contains("client_uuid"));
 }
+
+TEST(StreamingCheck, SeparatesEncoderTargetPayloadAndSocketTraffic) {
+  using namespace stream_check;
+  EXPECT_EQ(session_report(std::nullopt)["status"], "unavailable");
+  observations_t counters;
+  auto initial = session_report(counters.snapshot());
+  EXPECT_FALSE(initial.contains("applied_bitrate_kbps"));
+  EXPECT_FALSE(initial.contains("encode_call_mean_ms"));
+  counters.applied("nvenc", 80000);
+  counters.encoded_bytes = 9000000;
+  counters.encode_call_us = 90000;
+  counters.encode_call_samples = 60;
+  auto sample = counters.snapshot();
+  sample.sent_bytes = 12000000;
+  sample.send_failed_frames = 2;
+  sample.elapsed_ms = 1000;
+  sample.stress_session = "generation";
+  auto report = session_report(sample);
+  EXPECT_EQ(report.at("encoder"), "nvenc");
+  EXPECT_EQ(report.at("applied_bitrate_kbps"), 80000);
+  EXPECT_EQ(report.at("encoded_bytes"), 9000000);
+  EXPECT_EQ(report.at("sent_bytes"), 12000000);
+  EXPECT_EQ(report.at("send_failed_frames"), 2);
+  EXPECT_EQ(report.at("encode_call_mean_ms"), 1.5);
+  EXPECT_FALSE(report.contains("packet_loss"));
+  EXPECT_FALSE(report.contains("client_uuid"));
+  EXPECT_EQ(report.at("stress_session"), "generation");
+  counters.applied("nvenc", 60000);
+  EXPECT_EQ(counters.snapshot().applied_bitrate_kbps, 60000);
+}

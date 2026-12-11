@@ -761,6 +761,7 @@ namespace stream {
     // from device_uuid so that consecutive streams from the same Moonlight
     // client produce separate history rows.
     std::string history_uuid;
+    std::string stress_session;
     std::string stream_gpu_model;
     crypto::PERM permission;
 
@@ -772,6 +773,8 @@ namespace stream {
 
     std::atomic<session::state_e> state;
     std::atomic<stop_reason_e> stop_reason {stop_reason_e::none};
+
+    const std::shared_ptr<stream_check::observations_t> observations = std::make_shared<stream_check::observations_t>();
 
     // Real-time performance counters (updated by broadcast/control threads)
     struct {
@@ -924,7 +927,8 @@ namespace stream {
       for (auto *session : *ctx.control_server._sessions) {
         if (session) {
           sessions.push_back({session->device_uuid, session->config.monitor.bitrate, session->config.monitor.client_requested_bitrate,
-                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events});
+                              session->video.pacing_bitrate_kbps, session->video.idr_events, session->video.bitrate_events,
+                              session::has_running_video(*session) ? std::string_view(session->stress_session) : std::string_view {}});
         }
       }
       return action(sessions);
@@ -938,8 +942,8 @@ namespace stream {
     broadcast_controls.request_idr_for_all_sessions();
   }
 
-  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
-    return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps);
+  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps, std::string_view stress_session) {
+    return broadcast_controls.set_bitrate_for_sessions(client_uuid, bitrate_kbps, stress_session);
   }
 
   bool has_running_session_for_client(const std::string &client_uuid) {
@@ -953,6 +957,28 @@ namespace stream {
       }
     }
     return false;
+  }
+
+  std::optional<stream_check::sample_t> video_observation(const std::string &client_uuid) {
+    if (client_uuid.empty()) return std::nullopt;
+    std::optional<stream_check::sample_t> result;
+    for (const auto &session : rtsp_stream::get_sessions_snapshot()) {
+      if (!session || session->device_uuid != client_uuid || !session::has_running_video(*session)) continue;
+      // No selector is exposed. Never combine two remote monitors or guess which one.
+      if (result) return std::nullopt;
+      const auto &stats = session->stats;
+      auto sample = session->observations->snapshot();
+      sample.stress_session = session->stress_session;
+      sample.sent_frames = stats.frames_sent.load(std::memory_order_relaxed);
+      sample.sent_packets = stats.packets_sent.load(std::memory_order_relaxed);
+      sample.sent_bytes = stats.bytes_sent.load(std::memory_order_relaxed);
+      sample.send_failed_frames = stats.video_send_failures.load(std::memory_order_relaxed);
+      sample.host_processing_ms = stats.last_encode_latency_us10.load(std::memory_order_relaxed) / 10.0;
+      sample.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stats.start_time).count();
+      result = std::move(sample);
+    }
+    return result;
   }
 
   static const char *state_name(session::state_e st) {
@@ -2464,6 +2490,9 @@ namespace stream {
         continue;
       }
       const auto packet_pop_timestamp = std::chrono::steady_clock::now();
+      // Actual coded payload reaching the sender, before packetization, FEC and headers.
+      session->observations->encoded_bytes.fetch_add(packet->data_size(), std::memory_order_relaxed);
+      session->observations->encoded_frames.fetch_add(1, std::memory_order_relaxed);
       auto wire_state_it = wire_timeline_by_session.find(session);
       if (wire_state_it == wire_timeline_by_session.end()) {
         // Bound diagnostic state even if many sessions are created during one
@@ -3636,7 +3665,9 @@ namespace stream {
     session->video.qos = platf::enable_socket_qos(ref->video_sock.native_handle(), address, session->video.peer.port(), platf::qos_data_type_e::video, session->config.videoQosType != 0);
 
     BOOST_LOG(debug) << "Start capturing Video"sv;
-    video::capture(session->mail, session->config.monitor, session);
+    auto monitor = session->config.monitor;
+    monitor.observations = session->observations;
+    video::capture(session->mail, std::move(monitor), session);
   }
 
   void audioThread(session_t *session) {
@@ -4522,6 +4553,10 @@ namespace stream {
       // Fresh history identifier per stream so each start/stop cycle produces
       // a distinct row in the session_history database.
       session->history_uuid = uuid_util::uuid_t::generate().string();
+      uuid_util::uuid_t generation {};
+      if (RAND_bytes(generation.b8, sizeof(generation.b8)) == 1) {
+        session->stress_session = generation.string();
+      }
       session->permission = launch_session.perm;
 
       session->do_cmds = std::move(launch_session.client_do_cmds);

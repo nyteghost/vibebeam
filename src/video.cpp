@@ -5379,6 +5379,7 @@ namespace video {
     }
     session->request_idr_frame();
     raise_hdr_info_if_changed(hdr_event, last_hdr_info, std::move(pending_hdr_info));
+    if (config.observations) config.observations->applied(encoder.name, config.bitrate);
 
     if (config.input_only) {
       BOOST_LOG(info) << "Input only session, video will not be captured."sv;
@@ -5521,6 +5522,7 @@ namespace video {
         config.bitrate = *latest_bitrate;
         config.client_requested_bitrate = *latest_bitrate;
         if (session->set_bitrate(*latest_bitrate)) {
+          if (config.observations) config.observations->applied(encoder.name, config.bitrate);
           BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live)"sv;
         } else if (frame_nr > 1) {
           BOOST_LOG(info) << "Rebuilding encoder to apply runtime bitrate "sv << *latest_bitrate << " kbps"sv;
@@ -5633,6 +5635,7 @@ namespace video {
             ++loop_stats.popped_placeholder;
           } else {
             ++loop_stats.popped_real;
+            if (config.observations) config.observations->capture_inputs.fetch_add(1, std::memory_order_relaxed);
           }
           if (!placeholder_input && bootstrap_state.current_input_placeholder) {
             session->request_idr_frame();
@@ -5715,11 +5718,13 @@ namespace video {
         continue;
       }
 
+      const auto encode_start = std::chrono::steady_clock::now();
       if (encode(frame_nr++, *session, packets, channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
         BOOST_LOG(error) << "Could not encode video packet"sv;
         native_amf_runtime_failed = native_amf_session;
         break;
       }
+      if (config.observations) config.observations->encoding_time(encode_start);
       ++loop_stats.encoded;
 
       // A dropped submission leaves a hole in the wire frameIndex sequence, which
@@ -5730,6 +5735,7 @@ namespace video {
       // Count the drops so the condition stays observable.
       if (native_session && !native_session->was_last_input_accepted()) {
         ++loop_stats.dropped_submissions;
+        if (config.observations) config.observations->dropped_submissions.fetch_add(1, std::memory_order_relaxed);
       }
 
       if (placeholder_input) {
@@ -6012,6 +6018,7 @@ namespace video {
     raise_hdr_info_if_changed(ctx.hdr_events, ctx.last_hdr_info, std::move(hdr_info));
 
     encode_session.bootstrap.allow_placeholder_before_first_real = ctx.frame_nr <= 1;
+    if (ctx.config.observations) ctx.config.observations->applied(encoder.name, ctx.config.bitrate);
     encode_session.session = std::move(session);
 
     return encode_session;
@@ -6206,6 +6213,7 @@ namespace video {
               ctx->config.bitrate = *latest_bitrate;
               ctx->config.client_requested_bitrate = *latest_bitrate;
               if (pos->session->set_bitrate(*latest_bitrate)) {
+                if (ctx->config.observations) ctx->config.observations->applied(encoder.name, ctx->config.bitrate);
                 BOOST_LOG(info) << "Applied runtime bitrate "sv << *latest_bitrate << " kbps (live, sync)"sv;
               } else {
                 // avcodec encoder: rebuild synced sessions from their (now-updated) ctx config.
@@ -6228,6 +6236,7 @@ namespace video {
             }
 
             if (!placeholder_input) {
+              if (ctx->config.observations) ctx->config.observations->capture_inputs.fetch_add(1, std::memory_order_relaxed);
               capture_timestamp = img->frame_timestamp;
               host_processing_timestamp = img->host_processing_timestamp;
             }
@@ -6278,6 +6287,7 @@ namespace video {
             continue;
           }
 
+          const auto encode_start = std::chrono::steady_clock::now();
           if (encode(ctx->frame_nr++, *pos->session, ctx->packets, ctx->channel_data, frame_timestamp, capture_timestamp, host_processing_timestamp)) {
             BOOST_LOG(error) << "Could not encode video packet"sv;
             ctx->shutdown_event->raise(true);
@@ -6285,6 +6295,7 @@ namespace video {
             continue;
           }
 
+          if (ctx->config.observations) ctx->config.observations->encoding_time(encode_start);
           if (placeholder_input) {
             auto *amf_session = dynamic_cast<amf_encode_session_t *>(pos->session.get());
             pos->bootstrap.placeholder_encoded = !amf_session || amf_session->has_emitted_any_frame();

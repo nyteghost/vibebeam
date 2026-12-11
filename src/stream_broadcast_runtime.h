@@ -101,6 +101,7 @@ namespace stream::broadcast_runtime {
     std::reference_wrapper<std::atomic<int>> pacing_bitrate_kbps;
     safe::mail_raw_t::event_t<bool> idr_events;
     safe::mail_raw_t::event_t<int> bitrate_events;
+    std::string_view stress_session {};
   };
 
   using sessions_t = std::span<session_control_t>;
@@ -133,7 +134,7 @@ namespace stream::broadcast_runtime {
       }
     }
 
-    int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps) {
+    int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps, std::string_view stress_session = {}) {
       if (bitrate_kbps <= 0) {
         return 0;
       }
@@ -142,6 +143,17 @@ namespace stream::broadcast_runtime {
         return 0;
       }
       return _sessions(*ref.get(), [&](sessions_t sessions) {
+        // Check generation and uniqueness inside the same lock as the mutation.
+        // A delayed stress step cannot affect a replacement session or a second monitor.
+        if (!stress_session.empty()) {
+          bool found = false;
+          for (const auto &session : sessions) {
+            if (session.client_uuid != client_uuid) continue;
+            if (found || session.stress_session != stress_session) return 0;
+            found = true;
+          }
+          if (client_uuid.empty() || !found) return 0;
+        }
         return set_bitrate(sessions, client_uuid, bitrate_kbps, [&] {
           return !_admit || _admit(*ref.get(), client_uuid, bitrate_kbps);
         });

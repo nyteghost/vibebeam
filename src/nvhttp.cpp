@@ -7846,7 +7846,7 @@ launch_session->exact_target_hold.reset();
    * @brief Apply a runtime bitrate request from a verified client to its active sessions.
    * Writes the result (status_code, applied bitrate) into @p tree.
    */
-  void apply_runtime_bitrate(const verified_client_t &verified_client, const int requested, pt::ptree &tree) {
+  void apply_runtime_bitrate(const verified_client_t &verified_client, const int requested, pt::ptree &tree, std::string_view stress_session = {}) {
     if (requested <= 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7869,7 +7869,8 @@ launch_session->exact_target_hold.reset();
       BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;
     }
 
-    const int updated = stream::set_bitrate_for_sessions(verified_client->uuid, applied);
+    // An empty UUID is the internal broadcast selector, never a valid remote target.
+    const int updated = verified_client->uuid.empty() ? 0 : stream::set_bitrate_for_sessions(verified_client->uuid, applied, stress_session);
     if (updated < 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7893,8 +7894,7 @@ launch_session->exact_target_hold.reset();
   }
 
   void setBitrate(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
-    print_req<SunshineHTTPS>(request);
-
+    // Do not log generation guards, even at verbose level.
     pt::ptree tree;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
@@ -7910,7 +7910,14 @@ launch_session->exact_target_hold.reset();
     }
 
     auto args = request->parse_query_string();
-    apply_runtime_bitrate(verified_client, (int) util::from_view(get_arg(args, "bitrate", "0")), tree);
+    const auto generation = get_arg(args, "stress_session", "");
+    if (args.count("stress_session") && (args.count("stress_session") != 1 || generation.size() != 36)) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid stress session");
+      return;
+    }
+    apply_runtime_bitrate(verified_client, (int) util::from_view(get_arg(args, "bitrate", "0")), tree, generation);
   }
 
   /**
@@ -7984,7 +7991,7 @@ launch_session->exact_target_hold.reset();
     const auto client = get_verified_cert(request);
     const bool allowed = has_client_perm(client, PERM::_allow_view);
     bool own_session = false;
-    if (client && allowed) {
+    if (client && allowed && !client->uuid.empty()) {
       const auto sessions = rtsp_stream::get_all_session_uuids();
       own_session = std::find(sessions.begin(), sessions.end(), client->uuid) != sessions.end();
     }
@@ -7994,6 +8001,7 @@ launch_session->exact_target_hold.reset();
       return;
     }
     auto report = stream_check::base_report();
+    report["session"] = stream_check::session_report(stream::video_observation(client->uuid));
     report["host_version"] = PROJECT_VERSION;
     report["host_commit"] = PROJECT_VERSION_COMMIT;
 #if defined(__linux__)
