@@ -5,6 +5,7 @@ include_guard(GLOBAL)
 
 set(BOOST_VERSION "1.89.0")
 set(BOOST_COMPONENTS
+        container
         filesystem
         log
         process
