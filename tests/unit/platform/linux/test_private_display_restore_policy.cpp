@@ -1117,7 +1117,7 @@ TEST(LinuxPrivateDisplayHandoff, EnabledPhysicalLayoutBlocksTransferAndRetiredVi
   const auto adopted_without_orphan = adopt_greeter(record, current);
   ASSERT_TRUE(adopted_without_orphan);
   EXPECT_EQ(*adopted_without_orphan, record["topology"]);
-  std::optional<json> startup_snapshot = *adopted_without_orphan;
+  std::optional<json> startup_snapshot(std::in_place, *adopted_without_orphan);
   unsigned startup_writes = 0;
   EXPECT_EQ(snapshot_policy::prepare_startup(startup_snapshot, current, {"Virtual-1"},
     [&](const json &) { ++startup_writes; return true; }), snapshot_policy::startup_action_e::recover);
@@ -1164,7 +1164,7 @@ TEST(LinuxPrivateDisplayHandoff, ReboundIntentSurvivesDesktopRestartAndVirtualOn
 
 TEST(LinuxPrivateDisplayHandoff, PendingBaselineSurvivesOrphanDisappearanceBeforeNewAcquisition) {
   const auto original = greeter_handoff_record()["topology"];
-  std::optional<json> snapshot = original;
+  std::optional<json> snapshot(std::in_place, original);
   auto current = orphan_desktop();
   current["outputs"].erase(2);
   unsigned writes = 0;

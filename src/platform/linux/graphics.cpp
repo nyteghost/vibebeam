@@ -688,6 +688,8 @@ namespace egl {
   }
 #endif
 
+  void log_import_modifier_support(display_t::pointer display, const surface_descriptor_t &surface);
+
   std::optional<rgb_t> rgb_import_t::prepare(display_t::pointer display, gbm::device *device, const surface_descriptor_t &surface) {
     const auto started = std::chrono::steady_clock::now();
     // 0 = EGL DMA-BUF GPU import, 1 = linear CPU upload, 2 = GPU DMA-BUF snapshot copy

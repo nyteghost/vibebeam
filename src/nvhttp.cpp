@@ -7057,7 +7057,8 @@ launch_session->exact_target_hold.reset();
     }
 
     std::string content = platf::get_clipboard();
-    BOOST_LOG(info) << "[clipboard] Read by ["sv << verified_client->name << "]: "sv << content.size() << " bytes"sv;
+    // Automatic sync reads every few seconds; keep routine reads out of the info log.
+    BOOST_LOG(debug) << "[clipboard] Read by ["sv << verified_client->name << "]: "sv << content.size() << " bytes"sv;
     response->write(content);
     return;
   }
