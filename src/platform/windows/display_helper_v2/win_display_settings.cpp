@@ -343,7 +343,11 @@ namespace display_helper::v2 {
           attempt_target.targetInfo.modeInfoIdx = target_mode_index;
         }
       }
-      const UINT32 flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_ALLOW_CHANGES;
+      // This narrow reactivation lane must not let Windows retime the peer
+      // paths copied from the active topology. If the exact target timing
+      // cannot be added without changing those supplied modes, fail this
+      // attempt and let the existing recovery path handle it.
+      const UINT32 flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE;
       if (win_api_->setDisplayConfig(attempt_paths, attempt_modes, flags | SDC_VALIDATE) != ERROR_SUCCESS || cancelled() ||
           win_api_->setDisplayConfig(attempt_paths, attempt_modes, flags | SDC_APPLY) != ERROR_SUCCESS || cancelled()) {
         return false;
@@ -814,10 +818,11 @@ namespace display_helper::v2 {
     }
 
     try {
-      // Order-insensitive comparison: Windows enumerates topology groups in an
-      // arbitrary order, and treating that as a mismatch caused endless restore
-      // re-applies that scrambled MPO planes (fd98755b).
-      return codec::equal_snapshots_strict(capture_snapshot(), snapshot);
+      // Final validation must use the same requested-field contract as the
+      // restore operation. Unknown HDR or an omitted primary is not a request
+      // to clear the observed value; rejecting it here re-arms a completed
+      // restore and can overwrite later local display changes.
+      return codec::recovery_snapshot_matches(capture_snapshot(), snapshot);
     } catch (...) {
       return false;
     }

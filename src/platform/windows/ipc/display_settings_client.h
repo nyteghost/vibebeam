@@ -14,6 +14,14 @@
   #include "src/platform/windows/display_helper_borrow_protocol.h"
 
 namespace platf::display_helper_client {
+  // Bind future IPC connections to the exact helper process launched by the
+  // integration layer. Zero clears admission until a new helper is started.
+  void set_expected_helper_process_id(std::uint32_t process_id);
+
+  // Bind live IPC to the private pipe endpoint preclaimed by the host before
+  // launching the helper. Empty clears the endpoint and disables connection.
+  void set_private_control_pipe_name(std::string pipe_name, void *server_handle = nullptr);
+
   // Independent exact-version handshake; no old APPLY/DISARM capability is
   // accepted. Unknown completion is returned explicitly for the native fence.
   std::optional<::display_helper::borrow::result_t> acquire_borrow_quiescence(
@@ -70,6 +78,14 @@ namespace platf::display_helper_client {
   // True only after this live pipe has acknowledged a tagged v2 APPLY. An
   // unknown/legacy connection must use dispatch-only snapshot semantics.
   bool uses_v2_response_protocol();
+
+  // Reactivate the currently verified session's exact target without sending
+  // its full topology or reset state. Requires an acknowledged v2 session.
+  bool send_owned_reactivation(
+    const std::string &device_id,
+    std::function<bool()> cancelled,
+    int timeout_ms = 2500
+  );
 
   // Change only one display's refresh rate. This does not alter session snapshots,
   // topology, resolution, HDR, or the helper's restore state.

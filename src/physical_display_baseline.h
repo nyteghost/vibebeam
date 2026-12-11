@@ -34,6 +34,25 @@ namespace remote_display_topology {
         node.active = info.value("active", true);
         node.primary = node.active && info.value("primary", false);
       }
+#ifdef _WIN32
+      // Windows baselines may later be applied by the coordinator. Skip inactive
+      // outputs, and never let a missing origin silently become (0,0) for a
+      // second physical monitor.
+      if (info.is_null() || !node.active) continue;
+      if (!info.contains("origin_point") || !info["origin_point"].is_object() ||
+          !info["origin_point"].contains("x") || !info["origin_point"].contains("y") ||
+          !info["origin_point"]["x"].is_number_integer() || !info["origin_point"]["y"].is_number_integer()) {
+        continue;
+      }
+      node.device_id = node.id;
+      node.preexisting = true;
+      node.x = info["origin_point"]["x"].get<int>();
+      node.y = info["origin_point"]["y"].get<int>();
+      if (info.contains("resolution") && info["resolution"].is_object()) {
+        node.configured_mode.width = info["resolution"].value("width", node.configured_mode.width);
+        node.configured_mode.height = info["resolution"].value("height", node.configured_mode.height);
+      }
+#endif
       nodes.push_back(std::move(node));
     }
     return nodes;

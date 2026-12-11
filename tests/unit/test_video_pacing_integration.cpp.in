@@ -2,6 +2,8 @@
 #include "stream_protocol.h"
 #include "src/stream_broadcast_runtime.h"
 #include "src/sync.h"
+#include "src/video_pacing_policy.h"
+#include "src/video_adaptive_pacing.h"
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <array>
@@ -21,6 +23,7 @@
 using namespace std::literals;
 using namespace std::chrono_literals;
 using std::size_t;
+namespace pacing = stream::pacing;
 #define BOOST_LOG(level) if (false) std::cerr
 #define UPDATED_SOURCE @UPDATED@
 constexpr int MAX_RTP_HEADER_SIZE = 16, SS_ENC_VIDEO = 4, START_PACING_REJECTED = -2;
@@ -33,7 +36,8 @@ namespace pyrowave {
 }
 namespace config {
   struct { int pacing_max_bitrate_kbps = 0, fec_percentage = 20,
-               pyrowave_critical_fec_percentage = 20, video_max_batch_size_kb = 64; } stream;
+               pyrowave_critical_fec_percentage = 20, video_max_batch_size_kb = 64;
+          bool pacing_batch_demand_limit = false, pacing_group_demand_limit = false, host_adaptive_pacing = false; } stream;
 }
 struct config_t {
   struct { int bitrate = 150000, client_requested_bitrate = 150000, videoFormat = 1,
@@ -50,9 +54,16 @@ struct session_t {
   config_t config;
   std::string device_uuid = "client";
   safe::mail_t mail = std::make_shared<safe::mail_raw_t>();
+  struct address_t { bool v6 = false; bool is_v6() const { return v6; } };
+  struct peer_t { bool v6 = false; address_t address() const { return {v6}; } };
   struct {
     safe::mail_raw_t::event_t<int> bitrate_events;
+    std::atomic<int> pacing_bitrate_kbps {0};
+    bool adaptive_pacing_enabled = false;
+    std::mutex adaptive_pacing_mutex;
+    pacing::adaptive_pacing_t adaptive_pacing;
     bool cipher = false;
+    peer_t peer;
   } video;
   decltype(broadcast)::ptr_t broadcast_ref;
   session_t() { video.bitrate_events = mail->event<int>("dynamic_bitrate"); }
@@ -76,7 +87,7 @@ stream::broadcast_runtime::controls_t<Broadcast> controls {
     for (auto *session : *ctx.control_server._sessions) {
       if (session) {
         views.push_back({session->device_uuid, session->config.monitor.bitrate,
-          session->config.monitor.client_requested_bitrate, {}, session->video.bitrate_events});
+          session->config.monitor.client_requested_bitrate, session->video.pacing_bitrate_kbps, {}, session->video.bitrate_events});
       }
     }
     return action(views);
@@ -86,22 +97,40 @@ stream::broadcast_runtime::controls_t<Broadcast> controls {
   }
 };
 int publish_session(session_t &session) {
+@BITRATE_INIT@
 @PUBLISH@
   return 0;
 }
+// Logging is an external edge; the controller and sender decisions are production fragments.
+void log_adaptive_pacing(const pacing::adaptive_pacing_events_t &, const pacing::adaptive_pacing_snapshot_t &, std::uint64_t) {}
 std::pair<size_t, size_t> pace(int cap, bool encrypted = false, bool pyro = false, size_t blocksize = 1408,
-                             std::uint64_t packets = 0, bool delay_mode = false) {
+                             std::uint64_t packets = 0, bool delay_mode = false, bool demand_limit = false, bool adaptive = false, bool group_limit = false, size_t actual_frame_packets = 5, bool ipv6 = false) {
   config::stream.pacing_max_bitrate_kbps = cap;
+  config::stream.pacing_batch_demand_limit = demand_limit;
+  config::stream.pacing_group_demand_limit = group_limit;
   session_t instance;
+  instance.video.adaptive_pacing_enabled = adaptive && !pyro;
+  instance.video.adaptive_pacing = pacing::adaptive_pacing_t{instance.video.adaptive_pacing_enabled};
   instance.video.cipher = encrypted;
+  instance.video.peer.v6 = ipv6;
   auto *session = &instance;
   const bool pyrowave_session = pyro;
+  const auto &monitor = session->config.monitor;
+  const auto pacing_bitrate_kbps = pyrowave_session ?
+                                     (monitor.client_requested_bitrate > 0 ? monitor.client_requested_bitrate : monitor.bitrate) :
+                                     (monitor.bitrate > 0 ? monitor.bitrate : monitor.client_requested_bitrate);
+  session->video.pacing_bitrate_kbps.store(pacing_bitrate_kbps, std::memory_order_relaxed);
+  video_short_frame_header_t frame_header{};
+  const std::size_t payload_blocksize = blocksize - sizeof(video_packet_raw_t);
+  const std::size_t min_parity_shards = session->config.minRequiredFecPackets;
   for (int once = 0; once != 1; ++once) {
 @PACER@
     if (pyrowave_session) {
       ratecontrol_packets_in_1ms = 900; // deterministic adaptive-policy boundary
 @CLAMP@
-    }
+@ADAPTIVE@
+    std::size_t pacing_frame_packets = actual_frame_packets;
+@BATCH_QUANTUM@
 @BATCHES@
 @FRAME_DELAY@
     return {delay_mode ? size_t(frame_pacing_delay(packets).count()) : ratecontrol_packets_in_1ms, send_batch_size};
@@ -110,6 +139,28 @@ std::pair<size_t, size_t> pace(int cap, bool encrypted = false, bool pyro = fals
 }
 std::uint64_t sender_delay(int cap, bool encrypted = false, bool pyro = false, std::uint64_t packets = 1) {
   return pace(cap, encrypted, pyro, 1408, packets, true).first;
+}
+TEST(VideoPacingIntegration, AdaptiveDeadlinesRetainOperatorCeilingWithEitherBatchOption) {
+  for(const bool encrypted : {false,true})for(const bool demand : {false,true}) {
+    for(const int cap : {8000,200000,10000000})for(const std::uint64_t packets : {1u,101u,10001u}) {
+      const auto selected=pace(cap,encrypted,false,1408,packets,true,demand,true).first;
+      const auto hard_limit=stream::video_pacing_delay_ns(packets,1408+(encrypted?32:0),cap);
+      EXPECT_GE(selected,hard_limit);
+    }
+    // A fast operator ceiling must not replace the slower adaptive startup rate.
+    EXPECT_GT(pace(10000000,encrypted,false,1408,1000,true,demand,true).first,
+              stream::video_pacing_delay_ns(1000,1408+(encrypted?32:0),10000000));
+  }
+}
+TEST(VideoPacingIntegration, AdaptiveWithoutOperatorLimitUsesExactWireDeadlines) {
+  const auto expected=pacing::packet_pace_t::at_rate(300000000,1408+38+20+8).offset(1000).count();
+  EXPECT_EQ(pace(0,false,false,1408,1000,true,false,true).first,std::uint64_t(expected));
+  EXPECT_GT(pace(0,false,false,1408,1000,true,false,true).first,sender_delay(0,false,false,1000));
+  EXPECT_LE(pace(0,false,false,1408,0,false,true,true).second,pace(0,false,false,1408,0,false,false,true).second);
+}
+TEST(VideoPacingIntegration, PyroWaveIgnoresOrdinaryAdaptiveOption) {
+  for(const int cap : {0,8000,200000})for(const bool demand : {false,true})
+    EXPECT_EQ(pace(cap,true,true,1408,1000,true,demand,true),pace(cap,true,true,1408,1000,true,demand,false));
 }
 bool checks_deadline(int pacing_ceiling, size_t ratecontrol_group_packets_sent, size_t ratecontrol_frame_packets_sent, size_t ratecontrol_packets_in_1ms) {
   return @CONDITION@;
@@ -143,6 +194,7 @@ std::pair<bool, int> startup_response(int selected) {
   auto stream_session = std::make_shared<int>(0);
   std::string remote_address, startup_error;
   bool startup_failed = true;
+  bool failed_before_control_registration = false;
   int startup_status = 500;
 @RTSP_MAPPING@
   return {startup_failed, startup_status};
@@ -207,8 +259,8 @@ TEST(VideoPacingIntegration, ZeroKeepsLegacyAdmissionUpdatesAndPacing) {
     EXPECT_EQ(pace(0, true, false, block).first, legacy);
   }
   EXPECT_EQ(pace(0, false, true).first, 900u);
-  EXPECT_EQ(pace(0).second, 46u);
-  EXPECT_EQ(pace(0, true).second, 45u);
+  EXPECT_EQ(pace(0).second, 46u);  // Default-off preserves the configured 64 KiB group.
+  EXPECT_EQ(pace(0, true).second, 45u);  // Per-datagram encryption prefixes consume batch space.
   EXPECT_FALSE(checks_deadline(0, 0, 5, 71));
 }
 TEST(VideoPacingIntegration, PositiveCeilingIsNotRaisedAndIncludesEncryption) {
@@ -225,11 +277,20 @@ TEST(VideoPacingIntegration, PositiveCeilingIsNotRaisedAndIncludesEncryption) {
             pace(0, false, true, 216, 1000, true).first);
 }
 TEST(VideoPacingIntegration, ExplicitBatchAndDeadlineRespectThePacingQuantum) {
-  const auto [rate, batch] = pace(200000);
+  const auto [rate, batch] = pace(200000, false, false, 1408, 0, false, true);
   EXPECT_LE(batch, 200000u / 8 / 1408);
   EXPECT_TRUE(checks_deadline(200000, 0, 5, rate));
   config::stream.video_max_batch_size_kb = 16;
-  EXPECT_EQ(pace(200000).second, 11u);
+  EXPECT_EQ(pace(200000, false, false, 1408, 0, false, true).second, 11u);
+}
+TEST(VideoPacingIntegration, DemandQuantumIsExplicitlyOptInAndCappedPerCall) {
+  config::stream.video_max_batch_size_kb = 64;
+  const auto default_batch = pace(0, false, false, 1408, 0, false, false).second;
+  const auto opt_in_batch = pace(0, false, false, 1408, 0, false, true).second;
+  EXPECT_EQ(default_batch, 46u);
+  EXPECT_EQ(opt_in_batch, 14u);
+  EXPECT_LT(opt_in_batch, default_batch);
+  EXPECT_EQ(pace(0, false, true, 1408, 0, false, true).second, pace(0, false, true).second);
 }
 TEST(VideoPacingIntegration, FeasibleSubPacketRatesReachStartupAndFractionalSendDeadlines) {
   for (const bool encrypted : {false, true}) {
@@ -304,9 +365,56 @@ size_t frame_packets(size_t image_bytes, int packet_size, int percentage, int mi
   std::array<std::string_view, MAX_FEC_BLOCKS> fec_blocks {};
   std::array<int, MAX_FEC_BLOCKS> fec_block_percentages {};
 @SPLITTER@
-  size_t count = 0;
-  for (size_t i = 0; i != fec_blocks_needed; ++i) count += fec_packets(fec_blocks[i], blocksize, fec_block_percentages[i], minimum);
+  size_t count = 0, policy_count = 0;
+  for (size_t i = 0; i != fec_blocks_needed; ++i) {
+    count += fec_packets(fec_blocks[i], blocksize, fec_block_percentages[i], minimum);
+    const auto data_shards = (fec_blocks[i].size() + blocksize - 1) / blocksize;
+    policy_count += stream::pacing::fec_expanded_packets(data_shards, fec_block_percentages[i], minimum);
+  }
+  EXPECT_EQ(policy_count, count);
   return count;
+}
+TEST(VideoPacingIntegration, DemandGroupUsesActualFrameQuantumWithIndependentBatchOption) {
+  for (const bool ipv6 : {false,true}) for (const bool encrypted : {false, true}) for (const bool batch : {false, true}) {
+    for (const auto frame : {1u, 10000u, 156250u, 1000000u}) {
+      const auto actual = frame_packets(frame, 1392, 20, 2);
+      const auto quantum = pacing::packets_per_ms(0, 150000, 1376, 1408+38+(ipv6?40:20)+8+(encrypted?32:0), actual, 120, 0);
+      const auto selected = pace(0, encrypted, false, 1408, 0, false, batch, false, true, actual, ipv6);
+      EXPECT_EQ(selected.first, quantum);
+      EXPECT_LE(selected.second, quantum);
+      for (const auto sent : {0u, 1u, 101u, 10001u}) {
+        EXPECT_EQ(pace(0,encrypted,false,1408,sent,true,batch,false,true,actual,ipv6).first,
+                  std::uint64_t(pacing::packet_pace_t::fixed(quantum).offset(sent).count()));
+      }
+    }
+  }
+}
+TEST(VideoPacingIntegration, DemandGroupWaitThresholdRetainsFecTailAccounting) {
+  const auto quantum = pace(0,false,false,1408,0,false,false,false,true).first;
+  ASSERT_GT(quantum,3u);
+  // Replay the production wait condition across a short FEC-block tail.
+  // A whole next call can cross the threshold; debt remains cumulative.
+  EXPECT_TRUE(checks_deadline(0,0,0,quantum));
+  EXPECT_FALSE(checks_deadline(0,quantum-3,quantum-3,quantum));
+  EXPECT_TRUE(checks_deadline(0,2*quantum-3,2*quantum-3,quantum));
+  EXPECT_EQ(pace(0,false,false,1408,2*quantum-3,true,false,false,true).first,(2*quantum-3)*1000000/quantum);
+  EXPECT_TRUE(checks_deadline(8000,quantum-3,quantum-3,quantum));
+}
+TEST(VideoPacingIntegration, DemandGroupComposesWithAdaptiveAndHardCeilings) {
+  for (const int cap : {0, 8000, 200000, 10000000}) for (const bool encrypted : {false,true}) {
+    for (const bool batch : {false,true}) for (const auto sent : {1u,101u,10001u}) {
+      const auto group = pace(cap,encrypted,false,1408,sent,true,batch,false,true,1000).first;
+      const auto adaptive = pace(cap,encrypted,false,1408,sent,true,batch,true,false,1000).first;
+      EXPECT_EQ(pace(cap,encrypted,false,1408,sent,true,batch,true,true,1000).first,std::max(group,adaptive));
+      if (cap) EXPECT_GE(group,stream::video_pacing_delay_ns(sent,1408+(encrypted?32:0),cap));
+    }
+  }
+}
+TEST(VideoPacingIntegration, DemandGroupDoesNotAffectPyroWave) {
+  for(const int cap : {0,8000,200000}) for(const bool batch : {false,true}) for(const bool adaptive : {false,true}) {
+    EXPECT_EQ(pace(cap,true,true,1408,1000,true,batch,adaptive,true),pace(cap,true,true,1408,1000,true,batch,adaptive,false));
+    EXPECT_EQ(pace(cap,true,true,1408,0,false,batch,adaptive,true),pace(cap,true,true,1408,0,false,batch,adaptive,false));
+  }
 }
 TEST(VideoPacingIntegration, DemandBoundCoversActualProductionPacketizationAndFec) {
   unsigned fixtures = 0;

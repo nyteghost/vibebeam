@@ -71,6 +71,7 @@
 
 #ifdef __linux__
   #include "platform/linux/private_display.h"
+  #include "platform/linux/rtx_hdr_runtime.h"
 #endif
 
 #ifdef _WIN32
@@ -985,6 +986,7 @@ namespace config {
     true,  // wgc_pacing_smoothing
     "1920x1080x60",  // fallback_mode
     false,  // ignore_encoder_probe_failure
+    true  // wgc_direct_encoder_input
   };
 
   audio_t audio {
@@ -1005,6 +1007,9 @@ namespace config {
 
     20,  // fecPercentage
     64,  // video_max_batch_size_kb
+    false,  // pacing_batch_demand_limit (experimental per-call demand-based sizing; default off)
+    false,  // pacing_group_demand_limit (experimental per-frame group pacing; default off)
+    false,  // host_adaptive_pacing (experimental loss-responsive packet spacing; default off)
     20,  // pyrowave_critical_fec_percentage
 
     ENCRYPTION_MODE_NEVER,  // lan_encryption_mode
@@ -1055,6 +1060,7 @@ namespace config {
 
     true,  // keyboard enabled
     true,  // mouse enabled
+    "auto",  // Windows keyboard and mouse input backend
     true,  // controller enabled
     true,  // always send scancodes
     true,  // high resolution scrolling
@@ -1755,12 +1761,6 @@ namespace config {
   void apply_config(std::unordered_map<std::string, std::string> &&vars) {
     reset_runtime_config_to_defaults();
     std::chrono::milliseconds control_peer_timeout {0};
-#ifndef __ANDROID__
-    // TODO: Android can possibly support this
-    if (!fs::exists(stream.file_apps.c_str())) {
-      fs::copy_file(SUNSHINE_ASSETS_DIR "/apps.json", stream.file_apps);
-    }
-#endif
 
     nv::normalize_split_encode_alias(vars);
     log_config_settings(vars, true);
@@ -1923,6 +1923,7 @@ namespace config {
 
     string_f(vars, "capture", video.capture);
     bool_f(vars, "wgc_pacing_smoothing", video.wgc_pacing_smoothing);
+    bool_f(vars, "wgc_direct_encoder_input", video.wgc_direct_encoder_input);
     string_f(vars, "encoder", video.encoder);
     const auto configured_encoder = video.encoder;
     video.encoder = std::string(nvenc::canonical_encoder_name(video.encoder));
@@ -2169,6 +2170,8 @@ namespace config {
     string_f(vars, "audio_sink", audio.sink);
     string_f(vars, "virtual_sink", audio.virtual_sink);
     bool_f(vars, "stream_audio", audio.stream);
+    string_restricted_f(vars, "audio_format", audio.format, {"opus"sv, "ac3"sv, "eac3"sv});
+    bool_f(vars, "high_quality_audio", audio.high_quality_audio);
     bool_f(vars, "audio_sink_capture_only", audio.sink_capture_only);
     bool_f(vars, "stream_mic", audio.stream_mic);
     bool_f(vars, "install_steam_audio_drivers", audio.install_steam_drivers);
@@ -2242,6 +2245,9 @@ namespace config {
     vars.erase("pyrowave_send_rate_mbps");
     int_between_f(vars, "pyrowave_critical_fec_percentage", stream.pyrowave_critical_fec_percentage, {0, 255});
     int_between_f(vars, "video_max_batch_size_kb", stream.video_max_batch_size_kb, {0, 64});
+    bool_f(vars, "pacing_batch_demand_limit", stream.pacing_batch_demand_limit);
+    bool_f(vars, "pacing_group_demand_limit", stream.pacing_group_demand_limit);
+    bool_f(vars, "host_adaptive_pacing", stream.host_adaptive_pacing);
     if (stream.video_max_batch_size_kb == 0) {
       stream.video_max_batch_size_kb = 64;
     } else if (stream.video_max_batch_size_kb != 16 && stream.video_max_batch_size_kb != 32 && stream.video_max_batch_size_kb != 64) {
@@ -2291,6 +2297,7 @@ namespace config {
 
     bool_f(vars, "mouse", input.mouse);
     bool_f(vars, "keyboard", input.keyboard);
+    string_restricted_f(vars, "keyboard_mouse_backend", input.keyboard_mouse_backend, {"auto"sv, "sendinput"sv, "vhf"sv});
     bool_f(vars, "controller", input.controller);
 
     bool_f(vars, "always_send_scancodes", input.always_send_scancodes);
@@ -2471,6 +2478,9 @@ namespace config {
     // Publish only after parsing and apply_config side effects succeed. Reset
     // and failed applies leave the preceding completed settings visible.
     g_hardware_metrics_config.publish({sunshine.hardware_metrics, sunshine.hardware_metrics_interval});
+#ifdef __linux__
+    platf::rtx_hdr::notify_live_settings_changed();
+#endif
   }
 
   int parse(int argc, char *argv[]) {
@@ -2810,6 +2820,9 @@ namespace config {
         // Codec / capture negotiation
         "fec_percentage",
         "video_max_batch_size_kb",
+        "pacing_batch_demand_limit",
+        "pacing_group_demand_limit",
+        "host_adaptive_pacing",
         "pyrowave_critical_fec_percentage",
         "qp",
         "min_threads",

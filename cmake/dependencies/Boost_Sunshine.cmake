@@ -10,6 +10,7 @@ set(BOOST_COMPONENTS
         process
         program_options
         process
+        regex
         system
 )
 # system is not used by Sunshine, but by Simple-Web-Server, added here for convenience
@@ -28,6 +29,10 @@ if(BUILD_TESTS)
             log_setup
             property_tree
     )
+    # Linux component tests link Boost.UUID directly.
+    if(NOT WIN32)
+        list(APPEND BOOST_COMPONENTS uuid)
+    endif()
 endif()
 
 # algorithm, preprocessor, scope, and uuid are not used by Sunshine, but by libdisplaydevice, added here for convenience
@@ -87,15 +92,14 @@ if(NOT Boost_FOUND OR _boost_targets_missing)
     set(BOOST_HASH "SHA256=67acec02d0d118b5de9eb441f5fb707b3a1cdd884be00ca24b9a73c995511f74")
     # Boost 1.89 groups locale.hpp under include/boost/locale, although it is
     # a sibling of that directory. Patch only the verified fallback sources.
-    set(BOOST_LOCALE_PATCH_COMMAND "${CMAKE_COMMAND}" "-DBOOST_SOURCE_DIR=<SOURCE_DIR>"
-            -P "${CMAKE_CURRENT_LIST_DIR}/PatchBoostLocale.cmake")
 
     if(CMAKE_VERSION VERSION_LESS "3.24.0")
         FetchContent_Declare(
                 Boost
                 URL ${BOOST_URL}
                 URL_HASH ${BOOST_HASH}
-                PATCH_COMMAND ${BOOST_LOCALE_PATCH_COMMAND}
+                PATCH_COMMAND ${CMAKE_COMMAND} -DBOOST_SOURCE_DIR=<SOURCE_DIR>
+                    -P ${CMAKE_CURRENT_LIST_DIR}/patches/boost_locale_source_group.cmake
         )
     elseif(APPLE AND CMAKE_VERSION VERSION_GREATER_EQUAL "3.25.0")
         # add SYSTEM to FetchContent_Declare, this fails on debian bookworm
@@ -103,7 +107,8 @@ if(NOT Boost_FOUND OR _boost_targets_missing)
                 Boost
                 URL ${BOOST_URL}
                 URL_HASH ${BOOST_HASH}
-                PATCH_COMMAND ${BOOST_LOCALE_PATCH_COMMAND}
+                PATCH_COMMAND ${CMAKE_COMMAND} -DBOOST_SOURCE_DIR=<SOURCE_DIR>
+                    -P ${CMAKE_CURRENT_LIST_DIR}/patches/boost_locale_source_group.cmake
                 SYSTEM  # requires CMake 3.25+
                 OVERRIDE_FIND_PACKAGE  # requires CMake 3.24+, but we have a macro to handle it for other versions
         )
@@ -112,7 +117,8 @@ if(NOT Boost_FOUND OR _boost_targets_missing)
                 Boost
                 URL ${BOOST_URL}
                 URL_HASH ${BOOST_HASH}
-                PATCH_COMMAND ${BOOST_LOCALE_PATCH_COMMAND}
+                PATCH_COMMAND ${CMAKE_COMMAND} -DBOOST_SOURCE_DIR=<SOURCE_DIR>
+                    -P ${CMAKE_CURRENT_LIST_DIR}/patches/boost_locale_source_group.cmake
                 OVERRIDE_FIND_PACKAGE  # requires CMake 3.24+, but we have a macro to handle it for other versions
         )
     endif()

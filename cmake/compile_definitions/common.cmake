@@ -53,7 +53,6 @@ elseif(UNIX)
     endif()
 endif()
 
-include_directories(BEFORE SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nv-codec-headers/include")
 file(GLOB NVENC_SOURCES CONFIGURE_DEPENDS "src/nvenc/*.cpp" "src/nvenc/*.h")
 list(APPEND PLATFORM_TARGET_FILES ${NVENC_SOURCES})
 
@@ -181,6 +180,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/app_catalog_policy.h"
         "${CMAKE_SOURCE_DIR}/src/steam_integration.cpp"
         "${CMAKE_SOURCE_DIR}/src/steam_integration.h"
+        "${CMAKE_SOURCE_DIR}/src/steam_controller_protocol.h"
         "${CMAKE_SOURCE_DIR}/src/steam_artwork.cpp"
         "${CMAKE_SOURCE_DIR}/src/steam_artwork.h"
         "${CMAKE_SOURCE_DIR}/src/steam_sync_policy.cpp"
@@ -208,6 +208,7 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/app_framegen_config.h"
         "${CMAKE_SOURCE_DIR}/src/platform/linux/smooth_motion_policy.h"
         "${CMAKE_SOURCE_DIR}/src/deferred_action.h"
+        "${CMAKE_SOURCE_DIR}/src/paused_app_monitor.h"
         "${CMAKE_SOURCE_DIR}/src/process_catalog.cpp"
         "${CMAKE_SOURCE_DIR}/src/process_catalog.h"
         "${CMAKE_SOURCE_DIR}/src/process_context.h"
@@ -340,6 +341,11 @@ include_directories(
         ${Opus_INCLUDE_DIR}
         ${Boost_INCLUDE_DIRS}  # has to be the last, or we get runtime error on macOS ffmpeg encoder
 )
+
+# Pin the CUDA dispatch ABI after the bulk include list above. FFmpeg bundles
+# may provide an older CudaFunctions layout; every object sharing that table
+# (including TrueHDR and its tests) must use the same repository revision.
+include_directories(BEFORE SYSTEM "${CMAKE_SOURCE_DIR}/third-party/nv-codec-headers/include")
 
 list(APPEND SUNSHINE_EXTERNAL_LIBRARIES
         ${MINIUPNP_LIBRARIES}

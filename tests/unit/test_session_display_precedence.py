@@ -23,6 +23,8 @@ dependency_includes = [flag for group in args.include_dir for path in group.spli
 source = args.source_dir
 launch = (source / 'nvhttp.cpp').read_text()
 helpers = (source / 'platform/windows/display_helper_request_helpers.cpp').read_text()
+# Wiring guard: the builder behavior is exercised by test_component_display_helper_saved_placement.
+assert 'apply_saved_stream_layout(builder, saved, target->device_id, layout_flags.isolated)' in helpers
 webrtc = (source / 'webrtc_stream.cpp').read_text()
 linux = (source / 'platform/linux/private_display.cpp').read_text()
 start = linux.index('    auto effective_video = config::video;')
@@ -172,7 +174,8 @@ class SessionDisplayConfigurationHelper {
 public:
  config::video_t video_config_, effective_video_config_;
  const rtsp_stream::launch_session_t &session_;
- SessionDisplayConfigurationHelper(const config::video_t &, const rtsp_stream::launch_session_t &, bool = false);
+ bool include_request_detail_log_fields_;
+ SessionDisplayConfigurationHelper(const config::video_t &, const rtsp_stream::launch_session_t &, bool = false, bool = true);
 };
 """ + constructor + r"""
 }
@@ -237,7 +240,7 @@ int main() {
  client = {}; client.config_overrides["dd_configuration_option"] = "verify_only";
  check("client generic beats dedicated app", client, app, Prep::verify_only);
  app = {}; app.virtual_screen = true; app.dd_config_option_override = Prep::verify_only;
- check("explicit app VerifyOnly", {}, app, Prep::verify_only);
+ check("app virtual choice beats app VerifyOnly", {}, app, Prep::ensure_active);
  client = {}; client.output_name_override = "physical";
  check("physical target keeps VerifyOnly", client, {}, Prep::verify_only);
  client = {}; client.virtual_display_mode_override = "disabled";
@@ -250,7 +253,9 @@ int main() {
  client.config_overrides["dd_configuration_option"] = "ensure_primary";
  check("client generic activating policy beats dedicated app VerifyOnly", client, app, Prep::ensure_primary);
  app = {}; app.virtual_screen = true; app.config_overrides["dd_configuration_option"] = "verify_only";
- check("app generic VerifyOnly remains explicit", {}, app, Prep::verify_only);
+ check("app virtual choice beats app generic VerifyOnly", {}, app, Prep::ensure_active);
+ client = {}; client.config_overrides["dd_configuration_option"] = "verify_only";
+ check("client VerifyOnly beats app virtual choice", client, app, Prep::verify_only);
  client = {}; client.virtual_display_mode_override = "per_client";
  check("client virtual choice beats lower app generic VerifyOnly", client, app, Prep::ensure_active);
  client.config_overrides["dd_configuration_option"] = "verify_only";

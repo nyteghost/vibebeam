@@ -289,7 +289,14 @@ static bool valid_backend_identity(const struct session_identity *identity) {
   *separator++ = 0;
   unsigned long pid = 0, start = 0;
   if (!parse_number(numbers, 1, INT_MAX, &pid) || !parse_number(separator, 1, ULONG_MAX, &start)) return false;
-  return !identity->x_display[0] && !identity->xauthority[0];
+  // Hyprland's Xwayland has no Xauthority; the controller binds any display.
+  return !identity->xauthority[0];
+}
+
+// systemd applies UnsetEnvironment= after --setenv; keep the bound display.
+static const char *hyprland_unset_environment(const struct session_identity *identity) {
+  return identity->x_display[0] ? "--property=UnsetEnvironment=XAUTHORITY"
+                                : "--property=UnsetEnvironment=DISPLAY XAUTHORITY";
 }
 
 static bool validate_xauthority(const struct session_identity *identity) {
@@ -1214,9 +1221,7 @@ static int exec_user_service(const struct session_identity *identity, const char
     arguments[index++] = "--property=Restart=no";
     arguments[index++] = "--property=RemainAfterExit=no";
     if (hyprland_kms_identity(identity)) {
-      // UWSM's manager can retain Xwayland variables. This slice deliberately
-      // authorizes native Wayland apps only, with no unverified X11 endpoint.
-      arguments[index++] = "--property=UnsetEnvironment=DISPLAY XAUTHORITY";
+      arguments[index++] = (char *) hyprland_unset_environment(identity);
     }
     arguments[index++] = "--unit";
     arguments[index++] = unit;
@@ -1346,6 +1351,16 @@ static char *clipboard_variant_literal(const unsigned char *bytes, size_t length
   return literal;
 }
 
+static bool rtx_hdr_foreground_arguments_are_safe(int argc, char **argv) {
+  unsigned long id = 0;
+  if (argc != 4) return false;
+  if (!strcmp(argv[2], "steam") || !strcmp(argv[2], "lutris"))
+    return parse_number(argv[3], 1, !strcmp(argv[2], "steam") ? UINT32_MAX : LONG_MAX, &id);
+  // Compared as data to the selected user's active /proc executable, never
+  // executed or interpreted by a shell. No filesystem contents are returned.
+  return !strcmp(argv[2], "executable") && argv[3][0] && strlen(argv[3]) <= 4096;
+}
+
 static bool display_observe_arguments_are_safe(int argc, char **argv) {
   return argc == 2 && (!strcmp(argv[1], "display-observe") || !strcmp(argv[1], "display-observe-events"));
 }
@@ -1378,10 +1393,13 @@ static bool steam_big_picture_request(const char *operation, const char *command
          steam_big_picture_uri(command);
 }
 
-static bool hyprland_request_supported(const char *operation) {
+static bool hyprland_request_supported(const struct session_identity *identity, const char *operation) {
   return !strcmp(operation, "display-observe") || !strcmp(operation, "display-observe-events") ||
          !strncmp(operation, "audio-", 6) || !strncmp(operation, "provider-", 9) ||
-         !strcmp(operation, "app");
+         !strcmp(operation, "app") ||
+         // X11/Proton launches need the bound Xwayland display.
+         (identity->x_display[0] && (!strcmp(operation, "steam") || !strcmp(operation, "steam-direct") ||
+                                     !strcmp(operation, "lutris")));
 }
 
 static int execute_request(int argc, char **argv,
@@ -1389,9 +1407,9 @@ static int execute_request(int argc, char **argv,
                            gid_t service_gid) {
   if (argc < 2) return 2;
   enum operation {
-    DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
+    DISPLAY_QUERY, DISPLAY_APPLY, DISPLAY_OBSERVE, DISPLAY_POWER, DISPLAY_WAKE, DISPLAY_INHIBIT, DISPLAY_RETAIN, TOUCH_MAP, AUDIO_GET_DEFAULT, AUDIO_LIST_SINKS, AUDIO_SET_DEFAULT,
     AUDIO_CREATE_NULL, AUDIO_REMOVE_NULL, AUDIO_CAPTURE, STEAM, STEAM_BIG_PICTURE, STEAM_DIRECT, GLOBAL_LIMITER, LUTRIS, LUTRIS_WAYLAND_HDR, MANAGED_FOCUS,
-    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, APP, APP_WAYLAND_HDR,
+    PROVIDER_STEAM_SCAN, PROVIDER_LUTRIS_SCAN, PROVIDER_STEAM_ARTWORK, PROVIDER_LUTRIS_ARTWORK, RTX_HDR_FOREGROUND, APP, APP_WAYLAND_HDR,
     CLIPBOARD_GET, CLIPBOARD_SET
   } operation;
   unsigned long first_number = 0, second_number = 0, third_number = 0;
@@ -1415,6 +1433,7 @@ static int execute_request(int argc, char **argv,
   else if (display_borrow_request(argc,argv) && !strcmp(identity->role,"desktop")) operation = DISPLAY_INHIBIT;
   else if (!strcmp(argv[1], "display-power") && argc == 2) operation = DISPLAY_POWER;
   else if (!strcmp(argv[1], "display-wake") && argc == 2) operation = DISPLAY_WAKE;
+  else if (!strcmp(argv[1], "display-retain") && argc == 2) operation = DISPLAY_RETAIN;
   else if (!strcmp(argv[1], "touch-map") && argc == 4 &&
            touch_map_arguments_are_safe(argv[2], argv[3])) operation = TOUCH_MAP;
   else if (!strcmp(argv[1], "display-apply") && display_apply_arguments_are_safe(argc, argv)) operation = DISPLAY_APPLY;
@@ -1449,6 +1468,9 @@ static int execute_request(int argc, char **argv,
   else if (!strcmp(argv[1], "managed-focus") &&
            managed_focus_arguments_are_safe(argc, argv) &&
            !strcmp(identity->role, "desktop")) operation = MANAGED_FOCUS;
+  else if (!strcmp(argv[1], "rtx-hdr-foreground") &&
+           rtx_hdr_foreground_arguments_are_safe(argc, argv) &&
+           !strcmp(identity->role, "desktop")) operation = RTX_HDR_FOREGROUND;
   else if (!strcmp(argv[1], "provider-steam-scan") && argc == 2 && !strcmp(identity->role, "desktop")) operation = PROVIDER_STEAM_SCAN;
   else if (!strcmp(argv[1], "provider-lutris-scan") && argc == 2 && !strcmp(identity->role, "desktop")) operation = PROVIDER_LUTRIS_SCAN;
   else if (argc == 2 && !strcmp(identity->role, "desktop") &&
@@ -1471,7 +1493,8 @@ static int execute_request(int argc, char **argv,
   }
 
   if (hyprland_kms_identity(identity) &&
-      (!hyprland_request_supported(argv[1]) || operation == STEAM_BIG_PICTURE)) {
+      (!hyprland_request_supported(identity, argv[1]) ||
+       (operation == STEAM_BIG_PICTURE && !identity->x_display[0]))) {
     fprintf(stderr, "vibepollo-session-broker: Hyprland KMS supports existing physical SDR outputs and native Wayland apps; request '%s' is unsupported\n", argv[1]);
     return 126;
   }
@@ -1495,11 +1518,14 @@ static int execute_request(int argc, char **argv,
       break;
     }
     case DISPLAY_POWER:
-    case DISPLAY_WAKE: {
+    case DISPLAY_WAKE:
+    case DISPLAY_RETAIN: {
+      const bool desktop = !strcmp(identity->role, "desktop");
       if(fcntl(DISPLAY_BORROW_LOCK_FD,F_GETFD)>=0 && (fcntl(DISPLAY_BORROW_LOCK_FD,F_SETFD,0)<0 || setenv(DISPLAY_BORROW_LOCK_ENV,"198",1)))return 126;
       char *const arguments[] = {"vibepollo-display-power",
         operation == DISPLAY_WAKE ? "wake" :
-        (!strcmp(identity->role, "desktop") ? "desktop" : "greeter"), NULL};
+        operation == DISPLAY_RETAIN ? (desktop ? "retain" : "retain-greeter") :
+        (desktop ? "desktop" : "greeter"), NULL};
       execv("/usr/libexec/vibeshine/vibepollo-display-power", arguments);
       break;
     }
@@ -1625,6 +1651,13 @@ static int execute_request(int argc, char **argv,
     case MANAGED_FOCUS: {
       char *const arguments[] = {"/usr/libexec/vibeshine/vibepollo-app-focus", "--managed",
                                 argv[2], argv[3], argv[4], argv[5], argv[6], NULL};
+      return exec_user_service(identity, NULL, arguments, false, false, 0, NULL);
+    }
+    case RTX_HDR_FOREGROUND: {
+      // KWin must read a temporary script from the desktop runtime directory.
+      // ProtectHome=read-only in this broker namespace prevents creating it;
+      // observe through the same supervised user boundary as managed focus.
+      char *const arguments[] = {"/usr/libexec/vibeshine/vibepollo-app-focus", "--foreground", argv[2], argv[3], NULL};
       return exec_user_service(identity, NULL, arguments, false, false, 0, NULL);
     }
     case LUTRIS:

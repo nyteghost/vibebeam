@@ -48,6 +48,8 @@
 #endif
 // local includes
 #include "config.h"
+#include "config_http_log_policy.h"
+#include "config_http_login_limiter.h"
 #include "host_stream_control.h"
 #include "update.h"
 #include "confighttp.h"
@@ -203,6 +205,9 @@ namespace confighttp {
     bool changed = false;
     for (const auto control : {remote_session::control_e::input, remote_session::control_e::monitor}) {
       const auto synthetic = remote_session::synthetic(control);
+      const auto key = control == remote_session::control_e::input ? "input" : "monitor";
+      if (file_tree.contains("removed-system-apps") && file_tree["removed-system-apps"].is_object() &&
+          file_tree["removed-system-apps"].contains(key)) continue;
       const auto artwork = remote_session::synthetic_artwork_filename(control);
       if (!artwork) {
         continue;
@@ -446,7 +451,7 @@ namespace confighttp {
              key == "rtx_hdr_peak_brightness";
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     std::string encode_config_override_value(const nlohmann::json &value) {
       if (value.is_string()) {
         return value.get<std::string>();
@@ -638,13 +643,18 @@ namespace confighttp {
    * @param request The HTTP request object.
    */
   void print_req(const req_https_t &request) {
-    BOOST_LOG(debug) << "HTTP "sv << request->method << ' ' << request->path;
+    // Keep routine read polling available at Verbose. In particular, opening
+    // the logs page should not continually add Debug lines to the file it reads.
+    const bool polling = request->method == "GET" &&
+                         (request->path == "/api/logs" || request->path == "/api/configLocale");
+    auto &logger = polling ? verbose : debug;
+    BOOST_LOG(logger) << "HTTP "sv << request->method << ' ' << request->path;
 
     if (!request->header.empty()) {
       BOOST_LOG(verbose) << "Headers:"sv;
       for (auto &[name, val] : request->header) {
         BOOST_LOG(verbose) << name << " -- "
-                           << (name == "Authorization" ? "CREDENTIALS REDACTED" : val);
+                           << (policy::is_sensitive_http_field(name) ? "CREDENTIALS REDACTED" : val);
       }
     }
 
@@ -652,7 +662,8 @@ namespace confighttp {
     if (!query.empty()) {
       BOOST_LOG(verbose) << "Query Params:"sv;
       for (auto &[name, val] : query) {
-        BOOST_LOG(verbose) << name << " -- " << val;
+        BOOST_LOG(verbose) << name << " -- "
+                           << (policy::is_sensitive_http_field(name) ? "CREDENTIALS REDACTED" : val);
       }
     }
   }
@@ -1077,6 +1088,15 @@ namespace confighttp {
       } else {
         response->write(result.code);
       }
+      return false;
+    }
+    return true;
+  }
+
+  bool authorize_remote(resp_https_t response, const req_https_t &request) {
+    const auto address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    if (auto result = check_remote_access(address); !result.ok) {
+      response->write(result.code, result.body, result.headers);
       return false;
     }
     return true;
@@ -1943,6 +1963,18 @@ namespace confighttp {
         }
       }
 
+      nlohmann::json restorable = nlohmann::json::array();
+      const auto &apps = file_tree["apps"];
+      for (const auto &[key, name] : std::array<std::pair<const char *, const char *>, 3> {{{"desktop", "Desktop"}, {"monitor", "Remote Monitor"}, {"input", "Remote Input"}}}) {
+        bool present = std::any_of(apps.begin(), apps.end(), [&](const auto &app) {
+          if (!app.is_object()) return false;
+          if (std::string_view {key} == "desktop") return app.value("name", std::string {}) == "Desktop";
+          const auto control = std::string_view {key} == "input" ? remote_session::control_e::input : remote_session::control_e::monitor;
+          return app.value("uuid", std::string {}) == remote_session::synthetic_uuid(control);
+        });
+        if (!present) restorable.push_back({{"id", key}, {"name", name}});
+      }
+      file_tree["restorable-system-apps"] = std::move(restorable);
       send_response(response, file_tree, "no-store");
     } catch (std::exception &e) {
       BOOST_LOG(warning) << "GetApps: "sv << e.what();
@@ -2133,7 +2165,7 @@ namespace confighttp {
 
       // Update apps file and refresh client cache
       confighttp::refresh_client_apps_cache(file_tree);
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
       const auto edited_uuid = input_tree.value("uuid", ""s);
       if (!edited_uuid.empty()) {
         (void) proc::proc.update_active_app_live_rtx_hdr_overrides(edited_uuid);
@@ -2150,7 +2182,7 @@ namespace confighttp {
     }
   }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
   void updateAppRtxHdrLive(resp_https_t response, req_https_t request) {
     if (!check_content_type(response, request, "application/json")) {
       return;
@@ -2554,10 +2586,17 @@ namespace confighttp {
       } else if (target_index && *target_index < apps_node.size()) {
         protected_index = *target_index;
       }
-      if (!provider_maintenance && protected_index &&
-          configurable_remote_session(apps_node[*protected_index].value("uuid", "")) != remote_session::control_e::none) {
-        bad_request(response, request, "Remote session applications cannot be deleted");
-        return;
+      if (!provider_maintenance && protected_index) {
+        const auto &app = apps_node[*protected_index];
+        const auto control = configurable_remote_session(app.value("uuid", std::string {}));
+        const char *key = control == remote_session::control_e::input ? "input" :
+                          control == remote_session::control_e::monitor ? "monitor" :
+                          app.value("name", std::string {}) == "Desktop" ? "desktop" : nullptr;
+        if (key) {
+          if (!file_tree.contains("removed-system-apps") || !file_tree["removed-system-apps"].is_object())
+            file_tree["removed-system-apps"] = nlohmann::json::object();
+          file_tree["removed-system-apps"][key] = app;
+        }
       }
 
       nlohmann::json::array_t new_apps;
@@ -2670,6 +2709,40 @@ namespace confighttp {
     }
   }
 
+  void restoreSystemApp(resp_https_t response, req_https_t request) {
+    if (!authenticate(response, request)) return;
+    try {
+      std::lock_guard lock {apps_file_mutex()};
+      const auto key = request->path_match[1].str();
+      auto file_tree = nlohmann::json::parse(file_handler::read_file(config::stream.file_apps.c_str()));
+      auto &apps = file_tree["apps"];
+      if (!apps.is_array()) throw std::invalid_argument("Apps configuration missing or invalid");
+      const auto control = key == "input" ? remote_session::control_e::input : remote_session::control_e::monitor;
+      const auto uuid = key == "desktop" ? std::string {} : remote_session::synthetic_uuid(control);
+      for (const auto &app : apps) {
+        if (app.is_object() && (key == "desktop" ? app.value("name", std::string {}) == "Desktop" : app.value("uuid", std::string {}) == uuid)) {
+          bad_request(response, request, "System application already exists");
+          return;
+        }
+      }
+      nlohmann::json restored;
+      if (file_tree.contains("removed-system-apps") && file_tree["removed-system-apps"].is_object() && file_tree["removed-system-apps"].contains(key)) {
+        restored = file_tree["removed-system-apps"][key];
+        file_tree["removed-system-apps"].erase(key);
+      } else if (key == "desktop") {
+        restored = {{"name", "Desktop"}, {"image-path", "desktop.png"}, {"uuid", uuid_util::uuid_t::generate().string()}};
+      } else {
+        restored = {{"name", key == "input" ? "Remote Input" : "Remote Monitor"}, {"uuid", uuid},
+                    {"image-path", std::string {"remote-session/"} + std::string {*remote_session::synthetic_artwork_filename(control)}}};
+      }
+      apps.push_back(std::move(restored));
+      if (!refresh_client_apps_cache(file_tree)) throw std::runtime_error("Could not restore system application");
+      send_response(response, nlohmann::json {{"status", true}});
+    } catch (const std::exception &e) {
+      bad_request(response, request, e.what());
+    }
+  }
+
   /**
    * @brief Get the list of paired clients.
    * @param response The HTTP response object.
@@ -2699,6 +2772,12 @@ namespace confighttp {
 
   void refresh_remote_display_physical_baseline() {
     try {
+#ifdef _WIN32
+      // An inventory read must not replace a live stream's captured baseline.
+      if (remote_display_topology::instance().managed_client_identity_count() != 0) {
+        return;
+      }
+#endif
       const auto devices = nlohmann::json::parse(display_helper_integration::enumerate_devices_json(display_device::DeviceEnumerationDetail::Full));
       auto parsed = remote_display_topology::parse_physical_baseline(devices);
       if (!parsed) {
@@ -2714,7 +2793,9 @@ namespace confighttp {
 #endif
         nodes.push_back(std::move(node));
       }
-      remote_display_topology::instance().set_physical_baseline(std::move(nodes));
+      // Recheck ownership under the coordinator lock: a stream may have started
+      // while the Devices page was enumerating displays.
+      remote_display_topology::instance().refresh_idle_physical_baseline(std::move(nodes));
     } catch (const std::exception &e) {
       BOOST_LOG(warning) << "Remote display layout could not refresh physical monitor baseline: " << e.what();
     }
@@ -2946,16 +3027,24 @@ namespace confighttp {
         input_tree.contains("do") ||
         input_tree.contains("undo");
 
+      if (input_tree.contains("enabled") && !input_tree["enabled"].is_boolean()) {
+        bad_request(response, request, "enabled must be a boolean");
+        return;
+      }
       if (input_tree.contains("allow_sleep") && !input_tree["allow_sleep"].is_boolean()) {
         bad_request(response, request, "allow_sleep must be a boolean");
         return;
       }
-      if (!has_extended_fields && (hdr_profile.has_value() || input_tree.contains("allow_sleep"))) {
+      if (!has_extended_fields && (hdr_profile.has_value() || input_tree.contains("allow_sleep") || input_tree.contains("enabled"))) {
         bool updated = true;
         if (hdr_profile.has_value()) updated = nvhttp::set_client_hdr_profile(uuid, *hdr_profile);
         if (input_tree.contains("allow_sleep")) {
           output_tree["allow_sleep_updated"] = nvhttp::set_client_sleep_allowed(uuid, input_tree["allow_sleep"].get<bool>());
           updated = output_tree["allow_sleep_updated"].get<bool>() && updated;
+        }
+        if (input_tree.contains("enabled")) {
+          output_tree["enabled_updated"] = nvhttp::set_client_enabled(uuid, input_tree["enabled"].get<bool>());
+          updated = output_tree["enabled_updated"].get<bool>() && updated;
         }
         output_tree["status"] = updated;
         send_response(response, output_tree);
@@ -3038,6 +3127,10 @@ namespace confighttp {
       if (input_tree.contains("allow_sleep")) {
         output_tree["allow_sleep_updated"] = nvhttp::set_client_sleep_allowed(uuid, input_tree["allow_sleep"].get<bool>());
         updated = output_tree["allow_sleep_updated"].get<bool>() && updated;
+      }
+      if (input_tree.contains("enabled")) {
+        output_tree["enabled_updated"] = nvhttp::set_client_enabled(uuid, input_tree["enabled"].get<bool>());
+        updated = output_tree["enabled_updated"].get<bool>() && updated;
       }
       output_tree["status"] = updated;
       send_response(response, output_tree);
@@ -3186,6 +3279,26 @@ namespace confighttp {
     output_tree["providers"]["lutris"] = true;
     output_tree["providers"]["mangohud"] = true;
     const char *session_role = std::getenv("VIBEPOLLO_SESSION_ROLE");
+    // Read PCI identity without probing encoders or touching the active compositor.
+    bool has_nvidia = false, has_amd = false, has_intel = false;
+    std::error_code gpu_error;
+    for (const auto &entry : std::filesystem::directory_iterator("/sys/class/drm", gpu_error)) {
+      if (entry.path().filename().string().rfind("renderD", 0) != 0) continue;
+      std::ifstream vendor_file(entry.path() / "device/vendor");
+      unsigned vendor = 0;
+      if (!(vendor_file >> std::hex >> vendor)) continue;
+      has_nvidia |= vendor == 0x10de;
+      has_amd |= vendor == 0x1002 || vendor == 0x1022;
+      has_intel |= vendor == 0x8086;
+    }
+    output_tree["has_nvidia_gpu"] = has_nvidia;
+    output_tree["has_amd_gpu"] = has_amd;
+    output_tree["has_intel_gpu"] = has_intel;
+#ifdef SUNSHINE_ENABLE_NV_TRUEHDR
+    output_tree["rtx_hdr_supported"] = has_nvidia;
+#else
+    output_tree["rtx_hdr_supported"] = false;
+#endif
     const std::string role = session_role ? session_role : "unknown";
     output_tree["linux"] = {{"session_role", role == "desktop" || role == "greeter" ? role : "unknown"}};
     const char *machine_host = std::getenv("VIBEPOLLO_MACHINE_HOST");
@@ -5018,6 +5131,7 @@ namespace confighttp {
    * @api_examples{/api/password| POST| {"currentUsername":"admin","currentPassword":"admin","newUsername":"admin","newPassword":"admin","confirmNewPassword":"admin"}}
    */
   void savePassword(resp_https_t response, req_https_t request) {
+    if (!authorize_remote(response, request)) return;
     if ((!config::sunshine.username.empty() && !authenticate(response, request)) || !validateContentType(response, request, "application/json")) {
       return;
     }
@@ -6428,6 +6542,10 @@ namespace confighttp {
     configure_https_listener_diagnostics(server, [](std::string_view message) {
       BOOST_LOG(warning) << message;
     });
+    // Bound unauthenticated header and body buffering before route dispatch.
+    // Configuration payloads may include base64 artwork, so keep a generous
+    // ceiling while preventing request-driven memory exhaustion.
+    server.config.max_request_streambuf_size = 16U * 1024U * 1024U;
     server.default_resource["DELETE"] = [](resp_https_t response, req_https_t request) {
       bad_request(response, request);
     };
@@ -6530,7 +6648,8 @@ namespace confighttp {
     register_api_route("^/api/apps/delete$", "POST", deleteApp);
     register_blocking_api_route("^/api/apps/launch$", "POST", launchApp, nullptr, true);
     register_api_route("^/api/apps/close$", "POST", closeApp);
-#ifdef _WIN32
+    register_api_route("^/api/apps/system/(desktop|monitor|input)/restore$", "POST", restoreSystemApp);
+#if defined(_WIN32) || defined(__linux__)
     register_api_route("^/api/apps/rtx_hdr/live$", "POST", updateAppRtxHdrLive);
 #endif
     register_api_route("^/api/config$", "GET", getConfig);
@@ -6770,7 +6889,24 @@ namespace confighttp {
    * @api_examples{/api/auth/login| POST| {"username": "admin", "password": "password"}}
    */
   void loginUser(resp_https_t response, req_https_t request) {
+    if (!authorize_remote(response, request)) {
+      return;
+    }
     print_req(request);
+
+    static policy::LoginAttemptLimiter login_attempts;
+    const std::string remote_address = net::addr_to_normalized_string(request->remote_endpoint().address());
+    const auto admission = login_attempts.consume(remote_address);
+    if (!admission.allowed) {
+      nlohmann::json body {{"status", false}, {"error", "Too many login attempts"}};
+      SimpleWeb::CaseInsensitiveMultimap headers {
+        {"Content-Type", "application/json"},
+        {"Retry-After", std::to_string(admission.retry_after.count())},
+      };
+      add_cors_headers(headers);
+      response->write(SimpleWeb::StatusCode::client_error_too_many_requests, body.dump(), headers);
+      return;
+    }
 
     std::stringstream ss;
     ss << request->content.rdbuf();
@@ -6797,9 +6933,10 @@ namespace confighttp {
       if (auto ua = request->header.find("user-agent"); ua != request->header.end()) {
         user_agent = ua->second;
       }
-      std::string remote_address = net::addr_to_normalized_string(request->remote_endpoint().address());
-
       APIResponse api_response = session_token_api.login(username, password, redirect_url, remember_me, user_agent, remote_address);
+      if (api_response.status_code == StatusCode::success_ok) {
+        login_attempts.reset(remote_address);
+      }
       write_api_response(response, api_response);
 
     } catch (const nlohmann::json::exception &e) {

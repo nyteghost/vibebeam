@@ -113,6 +113,14 @@ namespace platf::display_power {
   }
 
   std::shared_ptr<void> acquire() {
+    // Serialize admission before taking the display mutation gate. The gate
+    // rejects a second thread rather than waiting, while this lease mutex
+    // already provides the ordering needed for concurrent stream starts.
+    // Taking the gate first would make otherwise compatible concurrent
+    // callers fail while the first caller is starting the shared worker.
+    std::lock_guard lock {lease_mutex};
+    auto target_mutation = display_target::leases().begin_mutation();
+    if (!target_mutation) return {};
     // Standalone/SteamOS does not have a machine session broker.
     if (!std::getenv("VIBEPOLLO_MACHINE_HOST")) {
       auto target_mutation = display_target::leases().begin_mutation();
@@ -120,12 +128,6 @@ namespace platf::display_power {
       static const auto noop = std::make_shared<int>(0);
       return noop;
     }
-    // Serialize broker requests before acquiring the mutation token.
-    // Otherwise concurrent stream owners race on begin_mutation() and
-    // incorrectly fail instead of sharing the same live display lease.
-    std::lock_guard lock {lease_mutex};
-    auto target_mutation = display_target::leases().begin_mutation();
-    if (!target_mutation) return {};
     if (auto lease = shared_lease.lock()) {
       if (!lease->alive()) {
         auto replacement = start_ready("display-power");
@@ -148,6 +150,15 @@ namespace platf::display_power {
     auto lease = start_ready("display-power");
     shared_lease = lease;
     return lease;
+  }
+
+  std::shared_ptr<void> retain_screen() {
+    if (!std::getenv("VIBEPOLLO_MACHINE_HOST")) {
+      static const auto noop = std::make_shared<int>(0);
+      return noop;
+    }
+    // Never share the capture lease: that one also inhibits suspend.
+    return start_ready("display-retain");
   }
 
   std::optional<std::map<std::string, dpms_state_t>> query_dpms_states(

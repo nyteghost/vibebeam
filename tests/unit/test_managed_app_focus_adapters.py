@@ -61,6 +61,7 @@ namespace playnite_launcher::focus {
 std::vector<DWORD> find_pids_under_install_dir_sorted(const std::wstring&){return {7};}
 bool get_process_image_path(DWORD pid,std::wstring &image){image=images.at(pid);return true;}
 bool confirm_foreground_pid(DWORD pid){return foreground&&windows.at(foreground).pid==pid;}
+bool is_eligible_game_window(HWND w){return windows.at(w).visible&&!windows.at(w).owned;}
 bool try_focus_hwnd(HWND w){++activations;foreground=w;if(during_activate)during_activate();return true;}
 PRODUCTION
 }
@@ -85,13 +86,48 @@ std::cout<<"production Windows discovery/focus helpers with OS ports: passed\n";
         subprocess.run([str(directory / 'helpers')], check=True)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--compiler', default='g++')
-    parser.add_argument('--node', default='node')
-    parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
-    args = parser.parse_args()
-    root = args.repo.resolve()
+def linux_rtx_hdr_foreground(root, compiler):
+    source = (root / 'packaging/linux/vibepollo-session-broker.c').read_text()
+    route = block(source, 'case RTX_HDR_FOREGROUND:')
+    harness = r"""
+#include <cassert>
+#include <cstring>
+#include <cstddef>
+struct session_identity {};
+static int user_calls=0, direct_calls=0;
+int execv(const char *, char *const[]) { ++direct_calls; return -1; }
+int exec_user_service(const session_identity *identity, const char *directory,
+                      char *const args[], bool recover, bool hdr,
+                      size_t stream_environment_count, char *const stream_environment[]) {
+  assert(identity && !directory && !recover && !hdr);
+  assert(stream_environment_count == 0 && !stream_environment);
+  assert(!std::strcmp(args[0],"/usr/libexec/vibeshine/vibepollo-app-focus"));
+  assert(!std::strcmp(args[1],"--foreground"));
+  assert(!std::strcmp(args[2],"steam") && !std::strcmp(args[3],"2679460"));
+  assert(!args[4]); ++user_calls; return 37;
+}
+int route(const session_identity *identity, char **argv) {
+  constexpr int RTX_HDR_FOREGROUND=1;
+  switch (RTX_HDR_FOREGROUND) { PRODUCTION }
+  return 126;
+}
+int main() {
+  session_identity identity;
+  char a0[]="broker", a1[]="rtx-hdr-foreground", a2[]="steam", a3[]="2679460";
+  char *args[]={a0,a1,a2,a3,nullptr};
+  assert(route(&identity,args)==37);
+  assert(user_calls==1 && direct_calls==0);
+}
+""".replace('PRODUCTION', route)
+    with tempfile.TemporaryDirectory(prefix='rtx-hdr-foreground-route-') as directory:
+        directory = Path(directory)
+        cpp = directory / 'route.cpp'
+        cpp.write_text(harness)
+        subprocess.run([compiler, '-std=c++23', str(cpp), '-o', str(directory / 'route')], check=True)
+        subprocess.run([str(directory / 'route')], check=True)
+
+
+def windows_adapter_harness(root):
     launcher = (root / 'tools/playnite_launcher/launcher.cpp').read_text()
     direct = block(launcher, 'auto focus_game_after_start = [&]()') + ';\nfocus_game_after_start();'
     fullscreen = '\n'.join(block(launcher, marker) for marker in (
@@ -104,6 +140,7 @@ def main():
     fullscreen = fullscreen.replace('std::chrono::steady_clock::now()', 'test_now')
     harness = r'''
 #include "src/managed_app_focus.h"
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <functional>
@@ -128,6 +165,7 @@ DWORD GetWindowThreadProcessId(HWND window,DWORD *pid) { if(pid)*pid=window<20?7
 namespace platf::dxgi { std::wstring utf8_to_wide(const std::string &s) {return {s.begin(),s.end()};} }
 namespace focus {
 std::vector<HWND> discover_game_windows(const std::wstring &,const std::wstring &,bool=false){if(during_discovery)during_discovery();return offered;}
+HWND find_foreground_game_window(const std::vector<HWND>& windows){return std::find(windows.begin(),windows.end(),foreground)!=windows.end()?foreground:0;}
 std::string window_identity(HWND w) { DWORD pid;GetWindowThreadProcessId(w,&pid);return std::to_string(pid)+":"+std::to_string(w); }
 bool focus_game_window(HWND w,std::function<bool()> cancel) {
  if(cancel())return false;
@@ -193,7 +231,7 @@ int main(){
  reset();Direct disabled;disabled.config.focus_attempts=0;disabled.tick();assert(!disabled.request_game_focus&&focus_calls==0);
  reset();Direct first;first.focus_exit_on_first_flag=true;test_now=start+25s;offered={11};first.tick();assert(!first.request_game_focus&&focus_calls==1);
  reset();Fullscreen fs;fs.tick();test_now=start+16s;fs.tick();assert(fs.game_focus_budget_active&&focus_calls==0);test_now=start+25s;offered={11};fs.tick();assert(focus_calls==1&&fs.game_successes_left==2);
- test_now=start+41s;fs.tick();assert(focus_calls==1);test_now=start+50s;offered={11,21};fs.tick();assert(foreground==21);assert(focus_calls==2&&fs.game_successes_left==1);
+ test_now=start+41s;fs.tick();assert(focus_calls==1);test_now=start+50s;offered={21};foreground=0;fs.tick();assert(foreground==21);assert(focus_calls==2&&fs.game_successes_left==1);
  fs.game_stop_signal=true;fs.active_game_flag=false;test_now=start+51s;fs.tick();assert(!fs.game_focus_budget_active&&!fs.game_focus_budget&&focus_calls==2);
  reset();Fullscreen empty;empty.tick();test_now=start+180s;offered={11};empty.tick();assert(!empty.game_focus_budget_active&&focus_calls==0);
  reset();Fullscreen longwait;longwait.config.focus_timeout_secs=240;longwait.tick();test_now=start+200s;offered={11};longwait.tick();assert(focus_calls==1);test_now=start+240s;longwait.tick();assert(!longwait.game_focus_budget_active);
@@ -203,12 +241,24 @@ int main(){
 '''
     harness = harness.replace('auto_type_placeholder', '''managed_app_focus::budget::clock::time_point next_game_focus_check=start,next_fullscreen_focus_check=start,fullscreen_focus_deadline=start;''')
     harness = harness.replace('DIRECT_BODY', direct).replace('FULLSCREEN_BODY', fullscreen).replace('SCHEDULE_BODY', schedule).replace('STOP_BODY', stop)
+    return harness
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--compiler', default='g++')
+    parser.add_argument('--node', default='node')
+    parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[2])
+    args = parser.parse_args()
+    root = args.repo.resolve()
+    harness = windows_adapter_harness(root)
     with tempfile.TemporaryDirectory(prefix='managed-focus-paths-') as directory:
         directory = Path(directory)
         cpp = directory / 'production.cpp'
         cpp.write_text(harness)
         subprocess.run([args.compiler, '-std=c++23', '-pthread', '-I', str(root), str(cpp), '-o', str(directory / 'paths')], check=True)
         subprocess.run([str(directory / 'paths')], check=True)
+    linux_rtx_hdr_foreground(root, args.compiler)
     windows_helpers(root, args.compiler)
     header = (root / 'packaging/linux/managed_app_focus_kwin.h').read_text()
     script = re.search(r'R"JS\((.*?)\)JS"', header, re.S).group(1)
@@ -216,8 +266,8 @@ int main(){
     js = r'''
 const assert=require('assert'),vm=require('vm');
 const production=PRODUCTION;
-function run(windows,pids,activate,accept=()=>true) {
- const workspace={windowList:()=>windows}; let active=null;
+function run(windows,pids,activate,accept=()=>true,initial=null) {
+ const workspace={windowList:()=>windows}; let active=initial;
  Object.defineProperty(workspace,'activeWindow',{get:()=>active,set:w=>{if(accept(w))active=w;}});
  const context={workspace,pids,activate};vm.runInNewContext(production,context);
  return {result:JSON.parse(JSON.stringify(context.result)),active};
@@ -233,6 +283,12 @@ assert.deepStrictEqual(run([native,xwayland],[8],[]).result.windows,['8:xwayland
 assert.deepStrictEqual(run([native,xwayland],[],[]).result.windows,[]);
 assert.deepStrictEqual(run([], [7],[]).result.windows,[]);
 let fallback=run([xwayland,native],[7,8],['8:xwayland-game','7:wayland-game'],w=>w===native);assert.strictEqual(fallback.active,native);assert.strictEqual(fallback.result.focused,true);
+// Read-only HDR observations must not unminimize or activate any window.
+native.minimized=false;
+let observe=run([native,xwayland],[1],[],()=>{throw Error('read-only query attempted activation');},native);
+assert.strictEqual(observe.result.foreground_pid,7);assert.strictEqual(observe.active,native);
+assert.strictEqual(run([native],[1],[],()=>true,{pid:99,normalWindow:false}).result.foreground_pid,0);
+assert.strictEqual(run([native],[1],[],()=>true,{pid:7,normalWindow:true,minimized:true}).result.foreground_pid,0);
 console.log('production KWin script: passed');
 '''.replace('PRODUCTION', json.dumps(script))
     subprocess.run([args.node, '-e', js], check=True)

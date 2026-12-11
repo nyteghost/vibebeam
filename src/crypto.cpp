@@ -12,6 +12,7 @@
 
 namespace crypto {
   using asn1_string_t = util::safe_ptr<ASN1_STRING, ASN1_STRING_free>;
+  using x509_name_t = util::safe_ptr<X509_NAME, X509_NAME_free>;
 
   cert_chain_t::cert_chain_t():
       _certs {},
@@ -463,8 +464,13 @@ namespace crypto {
       return {};
     }
 
-    const auto *data = ASN1_STRING_get0_data(asn1);
+    // The size_t accessor was introduced in 4.1, where the int accessor is deprecated.
+#if OPENSSL_VERSION_NUMBER >= 0x40100000L
+    const auto length = ASN1_STRING_get_length(asn1);
+#else
     const auto length = ASN1_STRING_length(asn1);
+#endif
+    const auto *data = ASN1_STRING_get0_data(asn1);
     if (!data || length <= 0) {
       return {};
     }
@@ -542,16 +548,14 @@ namespace crypto {
 
     X509_set_pubkey(x509.get(), pkey.get());
 
-    // Subject getters are read-only in OpenSSL 4. Build a name we own and let
-    // the setters copy it, which also works with OpenSSL 1.1 and 3.x.
-    util::safe_ptr<X509_NAME, X509_NAME_free> name {X509_NAME_new()};
+    x509_name_t name {X509_NAME_new()};
     if (!name ||
         X509_NAME_add_entry_by_txt(name.get(), "CN", MBSTRING_ASC, (const std::uint8_t *) cn.data(), (int) cn.size(), -1, 0) != 1 ||
         X509_set_subject_name(x509.get(), name.get()) != 1 ||
-        X509_set_issuer_name(x509.get(), name.get()) != 1) {
+        X509_set_issuer_name(x509.get(), name.get()) != 1 ||
+        X509_sign(x509.get(), pkey.get(), EVP_sha256()) <= 0) {
       return {};
     }
-    X509_sign(x509.get(), pkey.get(), EVP_sha256());
 
     return {pem(x509), pem(pkey)};
   }
