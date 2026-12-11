@@ -109,3 +109,16 @@ TEST(SpeedtestInternet, ThrowingTransferIsReportedNotPropagated) {
   EXPECT_NE(result.error.find("download"), std::string::npos);
   EXPECT_NE(result.error.find("upload"), std::string::npos);
 }
+
+TEST(SpeedtestInternet, TransferThatThrowsAfterBytesHasNoRate) {
+  const speedtest::transfer_fn fake = [](bool upload, std::chrono::steady_clock::time_point, const std::function<void(std::uint64_t)> &on_bytes) {
+    on_bytes(1000);
+    if (!upload) {
+      throw std::runtime_error("HTTP 403");
+    }
+  };
+  const auto result = speedtest::run_internet_test(fake, 1s);
+  EXPECT_EQ(result.down_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("download: HTTP 403"), std::string::npos);
+  EXPECT_TRUE(result.up_mbps.has_value());
+}

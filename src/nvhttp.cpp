@@ -7559,12 +7559,20 @@ launch_session->exact_target_hold.reset();
     struct speedtest_curl_state_t {
       std::chrono::steady_clock::time_point deadline;
       const std::function<void(std::uint64_t)> *on_bytes;
+      CURL *curl = nullptr;
       std::uint64_t upload_remaining = 0;
     };
 
     std::size_t speedtest_write_cb(char *, std::size_t size, std::size_t nmemb, void *userdata) {
+      auto &state = *static_cast<speedtest_curl_state_t *>(userdata);
+      // Do not count an HTTP error body as data: returning a short count aborts the transfer.
+      long http_status = 0;
+      curl_easy_getinfo(state.curl, CURLINFO_RESPONSE_CODE, &http_status);
+      if (http_status >= 400) {
+        return 0;
+      }
       const auto count = size * nmemb;
-      (*static_cast<speedtest_curl_state_t *>(userdata)->on_bytes)(count);
+      (*state.on_bytes)(count);
       return count;
     }
 
@@ -7597,7 +7605,7 @@ launch_session->exact_target_hold.reset();
         if (!curl) {
           throw std::runtime_error("could not create curl handle");
         }
-        speedtest_curl_state_t state {deadline, &on_bytes};
+        speedtest_curl_state_t state {deadline, &on_bytes, curl.get()};
         http::configure_curl_tls(curl.get());
         curl_easy_setopt(curl.get(), CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
         curl_easy_setopt(curl.get(), CURLOPT_USERAGENT, "Vibebeam-speedtest");
@@ -7629,13 +7637,13 @@ launch_session->exact_target_hold.reset();
           if (code == CURLE_ABORTED_BY_CALLBACK) {
             return;
           }
-          if (code != CURLE_OK) {
-            throw std::runtime_error(curl_easy_strerror(code));
-          }
           long http_status = 0;
           curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &http_status);
           if (http_status >= 400) {
             throw std::runtime_error("HTTP " + std::to_string(http_status));
+          }
+          if (code != CURLE_OK) {
+            throw std::runtime_error(curl_easy_strerror(code));
           }
         }
       };
@@ -7707,21 +7715,36 @@ launch_session->exact_target_hold.reset();
     auto slot = begin_speed_test(response, request, "Speed Test Internet"sv);
     if (!slot) return;
     std::thread([response, slot = std::move(slot)]() mutable {
-      const auto result = speedtest::run_internet_test(curl_speedtest_transfer());
-      BOOST_LOG(info) << "[speedtest] internet for ["sv << slot->client_name << "]: down "sv
-                      << (result.down_mbps ? std::format("{:.1f} Mbps"sv, *result.down_mbps) : "n/a"s) << ", up "sv
-                      << (result.up_mbps ? std::format("{:.1f} Mbps"sv, *result.up_mbps) : "n/a"s)
-                      << (result.error.empty() ? ""s : ", error: "s + result.error);
-      const auto number = [](const std::optional<double> &value) { return value ? nlohmann::json(*value) : nlohmann::json(nullptr); };
-      nlohmann::json body;
-      body["up_mbps"] = number(result.up_mbps);
-      body["down_mbps"] = number(result.down_mbps);
-      body["error"] = result.error;
-      SimpleWeb::CaseInsensitiveMultimap headers;
-      headers.emplace("Content-Type", "application/json; charset=utf-8");
-      headers.emplace("Cache-Control", "no-store");
-      response->close_connection_after_response = true;
-      response->write(SimpleWeb::StatusCode::success_ok, body.dump(), headers);
+      // Nothing may escape this thread (std::terminate), and the slot is released on every path.
+      try {
+        const auto result = speedtest::run_internet_test(curl_speedtest_transfer());
+        BOOST_LOG(info) << "[speedtest] internet for ["sv << slot->client_name << "]: down "sv
+                        << (result.down_mbps ? std::format("{:.1f} Mbps"sv, *result.down_mbps) : "n/a"s) << ", up "sv
+                        << (result.up_mbps ? std::format("{:.1f} Mbps"sv, *result.up_mbps) : "n/a"s)
+                        << (result.error.empty() ? ""s : ", error: "s + result.error);
+        const auto number = [](const std::optional<double> &value) { return value ? nlohmann::json(*value) : nlohmann::json(nullptr); };
+        nlohmann::json body;
+        body["up_mbps"] = number(result.up_mbps);
+        body["down_mbps"] = number(result.down_mbps);
+        body["error"] = result.error;
+        SimpleWeb::CaseInsensitiveMultimap headers;
+        headers.emplace("Content-Type", "application/json; charset=utf-8");
+        headers.emplace("Cache-Control", "no-store");
+        response->close_connection_after_response = true;
+        response->write(SimpleWeb::StatusCode::success_ok, body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace), headers);
+      }
+      catch (const std::exception &e) {
+        BOOST_LOG(warning) << "[speedtest] internet test failed: "sv << e.what();
+        try {
+          response->close_connection_after_response = true;
+          response->write(SimpleWeb::StatusCode::server_error_internal_server_error);
+        }
+        catch (...) {
+        }
+      }
+      catch (...) {
+        BOOST_LOG(warning) << "[speedtest] internet test failed: unknown error"sv;
+      }
       slot.reset();
     }).detach();
   }

@@ -120,8 +120,9 @@ namespace speedtest {
       catch (...) {
         failure = "unknown error";
       }
-      const auto rate = meter.mbps(std::chrono::steady_clock::now());
-      if (!rate || !failure.empty()) {
+      // A direction whose transfer threw is a failed measurement, whatever bytes arrived first.
+      const auto rate = failure.empty() ? meter.mbps(std::chrono::steady_clock::now()) : std::nullopt;
+      if (!rate) {
         if (!result.error.empty()) {
           result.error += "; ";
         }
