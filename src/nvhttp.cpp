@@ -7918,7 +7918,13 @@ launch_session->exact_target_hold.reset();
     }
 
     // An empty UUID is the internal broadcast selector, never a valid remote target.
-    const int updated = verified_client->uuid.empty() ? 0 : stream::set_bitrate_for_sessions(verified_client->uuid, applied, stress_session);
+    if (verified_client->uuid.empty()) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Missing paired client identity");
+      return;
+    }
+    const int updated = stream::set_bitrate_for_sessions(verified_client->uuid, applied, stress_session);
     if (updated < 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);

@@ -761,7 +761,12 @@ namespace stream {
     // from device_uuid so that consecutive streams from the same Moonlight
     // client produce separate history rows.
     std::string history_uuid;
-    std::string stress_session;
+    // The session generation stays fixed until teardown. If randomness is
+    // unavailable, passive diagnostics still work but stress tests stay disabled.
+    const std::string stress_session = [] {
+      uuid_util::uuid_t id {};
+      return RAND_bytes(id.b8, sizeof(id.b8)) == 1 ? id.string() : std::string {};
+    }();
     std::string stream_gpu_model;
     crypto::PERM permission;
 
@@ -4553,10 +4558,6 @@ namespace stream {
       // Fresh history identifier per stream so each start/stop cycle produces
       // a distinct row in the session_history database.
       session->history_uuid = uuid_util::uuid_t::generate().string();
-      uuid_util::uuid_t generation {};
-      if (RAND_bytes(generation.b8, sizeof(generation.b8)) == 1) {
-        session->stress_session = generation.string();
-      }
       session->permission = launch_session.perm;
 
       session->do_cmds = std::move(launch_session.client_do_cmds);
