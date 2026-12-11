@@ -9,6 +9,7 @@
 #if defined(__linux__)
 #include "platform/linux/capture_status.h"
 #endif
+#include "speedtest.h"
 #include "stream_check_report.h"
 
 // standard includes
@@ -7478,6 +7479,138 @@ launch_session->exact_target_hold.reset();
   }
 #endif
 
+  // Speed-test endpoints use no file descriptors, so they build on every platform.
+  // A paired client with view permission may run one while no stream is active.
+  namespace {
+    /** @brief Releases the speed-test admission taken for a client, exactly once, on every path. */
+    class speedtest_slot_t {
+    public:
+      explicit speedtest_slot_t(std::string client_id):
+          client_id {std::move(client_id)} {}
+      speedtest_slot_t(const speedtest_slot_t &) = delete;
+      speedtest_slot_t &operator=(const speedtest_slot_t &) = delete;
+      ~speedtest_slot_t() { speedtest::admission().end(client_id); }
+
+    private:
+      std::string client_id;
+    };
+
+    struct speedtest_down_stream_t {
+      speedtest_down_stream_t(resp_https_t response, std::string client_id, std::uint64_t remaining):
+          response {std::move(response)},
+          slot {std::move(client_id)},
+          remaining {remaining} {}
+
+      resp_https_t response;
+      speedtest_slot_t slot;
+      std::uint64_t remaining;
+    };
+
+    void sendSpeedTestChunk(const std::shared_ptr<speedtest_down_stream_t> &state) {
+      if (!state->remaining) return;
+      const auto &chunk = speedtest::payload();
+      const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(state->remaining, chunk.size()));
+      state->remaining -= count;
+      state->response->write(chunk.data(), count);
+      if (state->remaining) {
+        state->response->send([state](const auto &error) {
+          if (!error) sendSpeedTestChunk(state);
+        });
+      }
+    }
+  }  // namespace
+
+  /**
+   * Speed-test download: GET /actions/speedtest/down?bytes=<n>. Streams n bytes (capped) of random data.
+   */
+  void speedTestDown(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    const auto bytes = speedtest::parse_down_bytes(get_arg(request->parse_query_string(), "bytes", ""));
+    if (!bytes) {
+      response->write(SimpleWeb::StatusCode::client_error_bad_request);
+      response->close_connection_after_response = true;
+      return;
+    }
+
+    const auto client = get_verified_cert(request);
+    if (!has_client_perm(client, PERM::_allow_view)) {
+      log_permission_denied("Speed Test"sv, "View"sv, client);
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const std::string client_id = client->uuid.empty() ? client->name : client->uuid;
+    if (client_id.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id);
+    if (admission != speedtest::admission_e::ok) {
+      response->write(admission == speedtest::admission_e::streaming ?
+                        SimpleWeb::StatusCode::client_error_conflict :
+                        SimpleWeb::StatusCode::client_error_too_many_requests);
+      response->close_connection_after_response = true;
+      return;
+    }
+    // The state owns the slot, so it is released when the last chunk is sent or the connection drops.
+    auto state = std::make_shared<speedtest_down_stream_t>(response, client_id, *bytes);
+    BOOST_LOG(info) << "[speedtest] down for ["sv << client->name << "]: "sv << *bytes << " bytes"sv;
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/octet-stream");
+    headers.emplace("Content-Length", std::to_string(*bytes));
+    headers.emplace("Cache-Control", "no-store");
+    headers.emplace("X-Content-Type-Options", "nosniff");
+    response->write(SimpleWeb::StatusCode::success_ok, headers);
+    response->close_connection_after_response = true;
+    sendSpeedTestChunk(state);
+  }
+
+  /**
+   * Speed-test upload: POST /actions/speedtest/up with a raw body. The body is discarded; its size is returned.
+   */
+  void speedTestUp(resp_https_t response, req_https_t request) {
+    print_req<SunshineHTTPS>(request);
+
+    const auto client = get_verified_cert(request);
+    if (!has_client_perm(client, PERM::_allow_view)) {
+      log_permission_denied("Speed Test"sv, "View"sv, client);
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const std::string client_id = client->uuid.empty() ? client->name : client->uuid;
+    if (client_id.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id);
+    if (admission != speedtest::admission_e::ok) {
+      response->write(admission == speedtest::admission_e::streaming ?
+                        SimpleWeb::StatusCode::client_error_conflict :
+                        SimpleWeb::StatusCode::client_error_too_many_requests);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const speedtest_slot_t slot {client_id};
+
+    if (request->content.size() > speedtest::up_max_bytes) {
+      response->write(SimpleWeb::StatusCode::client_error_payload_too_large);
+      response->close_connection_after_response = true;
+      return;
+    }
+    const std::size_t content_size = request->content.size();
+    BOOST_LOG(info) << "[speedtest] up for ["sv << client->name << "]: "sv << content_size << " bytes"sv;
+
+    SimpleWeb::CaseInsensitiveMultimap headers;
+    headers.emplace("Content-Type", "application/json; charset=utf-8");
+    headers.emplace("Cache-Control", "no-store");
+    response->write(SimpleWeb::StatusCode::success_ok, "{\"bytes\":" + std::to_string(content_size) + "}", headers);
+    response->close_connection_after_response = true;
+  }
+
   /**
    * @brief Apply a runtime bitrate request from a verified client to its active sessions.
    * Writes the result (status_code, applied bitrate) into @p tree.
@@ -8295,6 +8428,8 @@ launch_session->exact_target_hold.reset();
     https_server.resource["^/actions/clipboard$"]["GET"] = getClipboard;
     https_server.resource["^/actions/clipboard$"]["POST"] = setClipboard;
     https_server.resource["^/actions/upload$"]["POST"] = uploadFile;
+    https_server.resource["^/actions/speedtest/down$"]["GET"] = speedTestDown;
+    https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;
 #if defined(__linux__)
     https_server.resource["^/actions/files$"]["GET"] = listHostFiles;
     https_server.resource["^/actions/download$"]["GET"] = downloadHostFile;
