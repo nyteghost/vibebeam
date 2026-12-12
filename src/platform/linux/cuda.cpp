@@ -4,6 +4,7 @@
  */
 // standard includes
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <chrono>
 #include <limits>
@@ -27,6 +28,7 @@ extern "C" {
 #include "graphics.h"
 #include "src/logging.h"
 #include "src/nvenc/nvenc_cuda.h"
+#include "src/nvenc/nvenc_plane_layout.h"
 #include "src/nvenc/nvenc_utils.h"
 #include "src/utility.h"
 #include "src/video.h"
@@ -635,15 +637,15 @@ namespace cuda {
         }
 #endif
 
-        if (owns_gl_context && guard) {
-          y_res.reset();
-          uv_res.reset();
-        } else {
-          // Encoder probes may tear down on a worker that cannot steal EGL's
-          // context. Releasing ownership lets CUDA/EGL reclaim registrations
-          // when their contexts are destroyed.
-          (void) y_res.release();
-          (void) uv_res.release();
+        for (auto &resource : plane_resources) {
+          if (owns_gl_context && guard) {
+            resource.reset();
+          } else {
+            // Encoder probes may tear down on a worker that cannot steal EGL's
+            // context. Releasing ownership lets CUDA/EGL reclaim registrations
+            // when their contexts are destroyed.
+            (void) resource.release();
+          }
         }
 
         if (stream && guard) {
@@ -669,6 +671,12 @@ namespace cuda {
           break;
         case NV_ENC_BUFFER_FORMAT_YUV420_10BIT:
           sw_format = AV_PIX_FMT_P010;
+          break;
+        case NV_ENC_BUFFER_FORMAT_YUV444:
+          sw_format = AV_PIX_FMT_YUV444P;
+          break;
+        case NV_ENC_BUFFER_FORMAT_YUV444_10BIT:
+          sw_format = AV_PIX_FMT_YUV444P16;
           break;
         default:
           BOOST_LOG(error) << "Unexpected native NVENC pixel format ["sv << platf::from_pix_fmt(pix_fmt) << ']';
@@ -776,27 +784,18 @@ namespace cuda {
       sws = std::move(*scaler);
       sws.apply_colorspace(colorspace);
 
-      if (check(
-            cdf->cuGraphicsGLRegisterImage(
-              &y_res,
-              nv12->tex[0],
-              GL_TEXTURE_2D,
-              CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY
-            ),
-            "Couldn't register native NVENC Y texture: "sv
-          )) {
-        return false;
-      }
-      if (check(
-            cdf->cuGraphicsGLRegisterImage(
-              &uv_res,
-              nv12->tex[1],
-              GL_TEXTURE_2D,
-              CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY
-            ),
-            "Couldn't register native NVENC UV texture: "sv
-          )) {
-        return false;
+      for (int plane = 0; plane < nv12->plane_count; ++plane) {
+        if (check(
+              cdf->cuGraphicsGLRegisterImage(
+                &plane_resources[plane],
+                nv12->tex[plane],
+                GL_TEXTURE_2D,
+                CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY
+              ),
+              "Couldn't register native NVENC plane texture: "sv
+            )) {
+          return false;
+        }
       }
 
       BOOST_LOG(info) << "NvEnc: experimental native CUDA backend initialized"sv;
@@ -846,15 +845,22 @@ namespace cuda {
         return -1;
       }
 
-      CUgraphicsResource resources[2] = {y_res.get(), uv_res.get()};
-      graphics_mapping_t mapping {*cdf, resources, 2, stream};
-      CU_CHECK(mapping.map(), "Couldn't map native NVENC GL textures in CUDA");
-
-      const auto *format = av_pix_fmt_desc_get(sw_format);
       const auto input_buffer = native_encoder->input_buffer();
       const auto input_pitch = native_encoder->input_pitch();
+      const auto layout = nvenc::plane_layout(buffer_format, native_width(), native_height(), input_pitch);
+      if (!layout || layout->count != nv12->plane_count) {
+        BOOST_LOG(error) << "Native NVENC input layout doesn't match the converted planes"sv;
+        return -1;
+      }
 
-      for (int plane = 0; plane < 2; ++plane) {
+      std::array<CUgraphicsResource, 3> resources {};
+      for (int plane = 0; plane < layout->count; ++plane) {
+        resources[plane] = plane_resources[plane].get();
+      }
+      graphics_mapping_t mapping {*cdf, resources.data(), static_cast<unsigned int>(layout->count), stream};
+      CU_CHECK(mapping.map(), "Couldn't map native NVENC GL textures in CUDA");
+
+      for (int plane = 0; plane < layout->count; ++plane) {
         CUDA_MEMCPY2D copy {};
         copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
         CU_CHECK(cdf->cuGraphicsSubResourceGetMappedArray(
@@ -866,11 +872,10 @@ namespace cuda {
                  "Couldn't get native NVENC mapped plane");
 
         copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
-        copy.dstDevice = input_buffer + (plane == 0 ? 0 : input_pitch * native_height());
+        copy.dstDevice = input_buffer + layout->planes[plane].offset;
         copy.dstPitch = input_pitch;
-        copy.WidthInBytes = (native_width() * format->comp[plane].step) >>
-                            (plane ? format->log2_chroma_w : 0);
-        copy.Height = native_height() >> (plane ? format->log2_chroma_h : 0);
+        copy.WidthInBytes = layout->planes[plane].width_bytes;
+        copy.Height = layout->planes[plane].rows;
 
         CU_CHECK(cdf->cuMemcpy2DAsync(&copy, stream), "Couldn't copy converted frame into native NVENC input");
       }
@@ -912,8 +917,8 @@ namespace cuda {
     egl::nv12_t nv12;
     egl::rgb_import_t rgb_import;
     egl::rgb_t rgb;
-    registered_resource_t y_res;
-    registered_resource_t uv_res;
+    // One registration per converted plane: Y, UV for 4:2:0 or Y, U, V for 4:4:4.
+    std::array<registered_resource_t, 3> plane_resources;
 
     std::unique_ptr<nvenc::nvenc_cuda> native_encoder;
 #ifdef SUNSHINE_ENABLE_NV_TRUEHDR

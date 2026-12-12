@@ -2058,8 +2058,8 @@ namespace video {
       platf::mem_type_e::cuda,
       platf::pix_fmt_e::nv12,
       platf::pix_fmt_e::p010,
-      platf::pix_fmt_e::unknown,
-      platf::pix_fmt_e::unknown
+      platf::pix_fmt_e::yuv444p,
+      platf::pix_fmt_e::yuv444p16
     ),
     {
       {}, {}, {}, {}, {}, {}, "av1_nvenc"s,
@@ -2070,7 +2070,7 @@ namespace video {
     {
       {}, {}, {}, {}, {}, {}, "h264_nvenc"s,
     },
-    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | OWNER_THREAD_TEARDOWN
+    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT | OWNER_THREAD_TEARDOWN
   };
 #endif
 
