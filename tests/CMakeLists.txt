@@ -626,6 +626,7 @@ sunshine_add_test_target(
     TEST_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvenc_api.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvenc_plane_layout.cpp"
     PRODUCT_SOURCES
     DEFINITIONS
     INCLUDE_DIRECTORIES
