@@ -2051,7 +2051,8 @@ namespace video {
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
   // Native Linux NVENC encoder. This is the preferred `nvenc` backend and
-  // consumes the same CUDA NV12/P010 conversion surface as the legacy path.
+  // consumes the same CUDA NV12/P010 conversion surface as the legacy path,
+  // plus planar YUV 4:4:4 (8-bit and 10-bit) rendered by the EGL converter.
   encoder_t nvenc {
     "nvenc"sv,
     std::make_unique<encoder_platform_formats_nvenc>(
