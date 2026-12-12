@@ -5,6 +5,8 @@
 #include <gmock/gmock.h>
 
 #include "src/nvenc/nvenc_plane_layout.h"
+#include "src/nvenc/nvenc_utils.h"
+#include "src/platform/common.h"
 
 TEST(NvencPlaneLayout, Nv12MatchesTodaysLayout) {
   auto l = nvenc::plane_layout(NV_ENC_BUFFER_FORMAT_NV12, 1920, 1080, 2048);
@@ -67,4 +69,15 @@ TEST(NvencPlaneLayout, OddHeightUsesIntegerHalf) {
 
 TEST(NvencPlaneLayout, UnsupportedFormatIsRejected) {
   EXPECT_FALSE(nvenc::plane_layout(NV_ENC_BUFFER_FORMAT_ARGB, 1920, 1080, 2048));
+}
+
+TEST(NvencFormatMapping, Yuv444pMapsToPlanarYuv444) {
+  EXPECT_EQ(nvenc::nvenc_format_from_sunshine_format(platf::pix_fmt_e::yuv444p), NV_ENC_BUFFER_FORMAT_YUV444);
+  EXPECT_EQ(nvenc::nvenc_format_from_sunshine_format(platf::pix_fmt_e::yuv444p16), NV_ENC_BUFFER_FORMAT_YUV444_10BIT);
+  EXPECT_EQ(nvenc::nvenc_format_from_sunshine_format(platf::pix_fmt_e::nv12), NV_ENC_BUFFER_FORMAT_NV12);
+  EXPECT_EQ(nvenc::nvenc_format_from_sunshine_format(platf::pix_fmt_e::p010), NV_ENC_BUFFER_FORMAT_YUV420_10BIT);
+}
+
+TEST(NvencFormatMapping, Yuv444pHasAName) {
+  EXPECT_EQ(platf::from_pix_fmt(platf::pix_fmt_e::yuv444p), "yuv444p");
 }

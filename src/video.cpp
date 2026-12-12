@@ -8001,6 +8001,8 @@ namespace video {
         return platf::pix_fmt_e::yuv420p10;
       case AV_PIX_FMT_YUV420P:
         return platf::pix_fmt_e::yuv420p;
+      case AV_PIX_FMT_YUV444P:
+        return platf::pix_fmt_e::yuv444p;
       case AV_PIX_FMT_NV12:
         return platf::pix_fmt_e::nv12;
       case AV_PIX_FMT_P010:

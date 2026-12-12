@@ -426,6 +426,7 @@ namespace platf {
     nv12,  ///< NV12
     p010,  ///< P010
     ayuv,  ///< AYUV
+    yuv444p,  ///< Planar 8-bit YUV 4:4:4
     yuv444p16,  ///< Planar 10-bit (shifted to 16-bit) YUV 4:4:4
     y410,  ///< Y410
     unknown  ///< Unknown
@@ -442,6 +443,7 @@ namespace platf {
       _CONVERT(nv12);
       _CONVERT(p010);
       _CONVERT(ayuv);
+      _CONVERT(yuv444p);
       _CONVERT(yuv444p16);
       _CONVERT(y410);
       _CONVERT(unknown);
