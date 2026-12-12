@@ -2051,15 +2051,16 @@ namespace video {
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
   // Native Linux NVENC encoder. This is the preferred `nvenc` backend and
-  // consumes the same CUDA NV12/P010 conversion surface as the legacy path.
+  // consumes the same CUDA NV12/P010 conversion surface as the legacy path,
+  // plus planar YUV 4:4:4 (8-bit and 10-bit) rendered by the EGL converter.
   encoder_t nvenc {
     "nvenc"sv,
     std::make_unique<encoder_platform_formats_nvenc>(
       platf::mem_type_e::cuda,
       platf::pix_fmt_e::nv12,
       platf::pix_fmt_e::p010,
-      platf::pix_fmt_e::unknown,
-      platf::pix_fmt_e::unknown
+      platf::pix_fmt_e::yuv444p,
+      platf::pix_fmt_e::yuv444p16
     ),
     {
       {}, {}, {}, {}, {}, {}, "av1_nvenc"s,
@@ -2070,7 +2071,7 @@ namespace video {
     {
       {}, {}, {}, {}, {}, {}, "h264_nvenc"s,
     },
-    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | OWNER_THREAD_TEARDOWN
+    PARALLEL_ENCODING | REF_FRAMES_INVALIDATION | YUV444_SUPPORT | OWNER_THREAD_TEARDOWN
   };
 #endif
 
@@ -7307,7 +7308,11 @@ namespace video {
     {
       // H.264 is special because encoders may support YUV 4:4:4 without supporting 10-bit color depth
       if (encoder.flags & YUV444_SUPPORT) {
-        config_t config_h264_yuv444 {1920, 1080, 60, 6000, 1000, 1, 0, 1, 0, 0, 1};
+        // Start from the H.264 4:2:0 probe config and set 4:4:4 by name: config_t gained
+        // prefer_sdr_10bit before chromaSamplingType, so a positional value would land there.
+        config_t config_h264_yuv444 = config_autoselect;
+        config_h264_yuv444.videoFormat = 0;
+        config_h264_yuv444.chromaSamplingType = 1;
         encoder.h264[encoder_t::YUV444] = disp->is_codec_supported(encoder.h264.name, config_h264_yuv444) &&
                                           validate_config(disp, encoder, config_h264_yuv444) >= 0;
       } else {
@@ -8001,6 +8006,8 @@ namespace video {
         return platf::pix_fmt_e::yuv420p10;
       case AV_PIX_FMT_YUV420P:
         return platf::pix_fmt_e::yuv420p;
+      case AV_PIX_FMT_YUV444P:
+        return platf::pix_fmt_e::yuv444p;
       case AV_PIX_FMT_NV12:
         return platf::pix_fmt_e::nv12;
       case AV_PIX_FMT_P010:

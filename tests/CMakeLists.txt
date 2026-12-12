@@ -642,11 +642,13 @@ sunshine_add_test_target(
     TEST_SOURCES
         "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvenc_api.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_nvenc_plane_layout.cpp"
     PRODUCT_SOURCES
+        "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/nvenc/nvenc_utils.cpp"
     DEFINITIONS
     INCLUDE_DIRECTORIES
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/nv-codec-headers/include"
-    LINK_LIBRARIES GTest::gmock GTest::gtest
+    LINK_LIBRARIES GTest::gmock GTest::gtest Boost::process
     DEPENDENCIES
 )
 

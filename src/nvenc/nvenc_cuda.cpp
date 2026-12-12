@@ -11,6 +11,7 @@
   #include <memory>
 
   #include "nvenc_api.h"
+  #include "nvenc_plane_layout.h"
   #include "src/logging.h"
 
 namespace nvenc {
@@ -215,27 +216,21 @@ namespace nvenc {
       return false;
     }
 
-    std::size_t bytes_per_sample;
-    switch (encoder_params.buffer_format) {
-      case NV_ENC_BUFFER_FORMAT_NV12:
-        bytes_per_sample = 1;
-        break;
-      case NV_ENC_BUFFER_FORMAT_YUV420_10BIT:
-        bytes_per_sample = 2;
-        break;
-      default:
-        BOOST_LOG(error) << "NvEnc: native CUDA input format is not supported: "
-                         << static_cast<int>(encoder_params.buffer_format);
-        return false;
+    // The pitch is not known before allocation; only the plane 0 row width
+    // and the total row count are used here, and neither depends on it.
+    const auto layout = plane_layout(encoder_params.buffer_format, encoder_params.width, encoder_params.height, 0);
+    if (!layout) {
+      BOOST_LOG(error) << "NvEnc: native CUDA input format is not supported: "
+                       << static_cast<int>(encoder_params.buffer_format);
+      return false;
     }
 
     if (!cuda_input_buffer) {
-      const auto allocation_height = encoder_params.height + (encoder_params.height / 2);
       if (cuda_functions->cuMemAllocPitch(
             &cuda_input_buffer,
             &cuda_input_pitch,
-            static_cast<std::size_t>(encoder_params.width) * bytes_per_sample,
-            allocation_height,
+            layout->planes[0].width_bytes,
+            layout->allocation_rows,
             16
           ) != CUDA_SUCCESS) {
         BOOST_LOG(error) << "NvEnc: couldn't allocate the CUDA input surface";

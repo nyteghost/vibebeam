@@ -207,8 +207,14 @@ namespace egl {
     EGLImage r8;
     EGLImage bg88;
 
+    // One texture per plane: Y and interleaved UV (2 planes), or Y, U and V (3 planes, 4:4:4).
     gl::tex_t tex;
+    // buf[0] renders luma (tex[0]). buf[1] renders chroma: tex[1] alone for 2 planes,
+    // or tex[1] and tex[2] as color attachments 0 and 1 for 3 planes.
     gl::frame_buf_t buf;
+
+    // Number of planes in tex: 2 or 3.
+    int plane_count = 2;
 
     // sizeof(va::DRMPRIMESurfaceDescriptor::objects) / sizeof(va::DRMPRIMESurfaceDescriptor::objects[0]);
     static constexpr std::size_t num_fds = 4;
@@ -302,11 +308,13 @@ namespace egl {
   );
 
   /**
-   * @brief Creates biplanar YUV textures to render into.
+   * @brief Creates YUV textures to render into.
+   * @details Two-plane formats (NV12, P010) get a full-size Y plane and a subsampled UV plane.
+   *          Three-plane 4:4:4 formats (YUV444P, YUV444P16) get three full-size planes.
    * @param width Width of the target frame.
    * @param height Height of the target frame.
    * @param format Format of the target frame.
-   * @return The new RGB texture.
+   * @return The new YUV target.
    */
   std::optional<nv12_t> create_target(int width, int height, AVPixelFormat format);
 
@@ -357,10 +365,12 @@ namespace egl {
 
   class sws_t {
   public:
-    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex);
+    static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex, bool yuv444 = false);
+    // Enters 4:4:4 mode when format has three planes (YUV444P, YUV444P16).
     static std::optional<sws_t> make(int in_width, int in_height, int out_width, int out_height, AVPixelFormat format);
 
-    // Convert the loaded image into the first two framebuffers
+    // Convert the loaded image into the first two framebuffers.
+    // In 4:4:4 mode fb[1] must hold the U and V planes as color attachments 0 and 1.
     int convert(gl::frame_buf_t &fb);
 
     // Make an area of the image black
@@ -381,9 +391,12 @@ namespace egl {
     gl::frame_buf_t cursor_framebuffer;
     gl::frame_buf_t copy_framebuffer;
 
-    // Y - shader, UV - shader, Cursor - shader
-    gl::program_t program[3];
+    // Y - shader, UV - shader, Cursor - shader, 4:4:4 UV - shader (only linked in 4:4:4 mode)
+    gl::program_t program[4];
     gl::buffer_t color_matrix;
+
+    // Render full-resolution U and V planes instead of one subsampled UV plane
+    bool yuv444 = false;
 
     int out_width;
     int out_height;
@@ -398,6 +411,9 @@ namespace egl {
     // Store latest cursor for load_vram
     std::uint64_t serial;
     std::uint64_t output_lut_serial;
+
+  private:
+    int convert_yuv444(gl::frame_buf_t &fb);
   };
 
   bool fail();
