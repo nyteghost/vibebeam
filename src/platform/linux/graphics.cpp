@@ -984,6 +984,7 @@ namespace egl {
       eglCreateImage(egl_display, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, nullptr, uv_attribs.data()),
       gl::tex_t::make(2),
       gl::frame_buf_t::make(2),
+      2,
       std::move(fds)
     };
 
@@ -1027,20 +1028,75 @@ namespace egl {
   }
 
   /**
-   * @brief Create biplanar YUV textures to render into.
+   * @brief Create full-resolution Y, U and V textures to render into (4:4:4).
    * @param width Width of the target frame.
    * @param height Height of the target frame.
-   * @param format Format of the target frame.
-   * @return The new RGB texture.
+   * @param plane_format Sized GL format of every plane (R8 or R16).
+   * @return The new YUV target.
    */
-  std::optional<nv12_t> create_target(int width, int height, AVPixelFormat format) {
+  static std::optional<nv12_t> create_yuv444_target(int width, int height, GLint plane_format) {
     nv12_t nv12 {
       EGL_NO_DISPLAY,
       EGL_NO_IMAGE,
       EGL_NO_IMAGE,
-      gl::tex_t::make(2),
+      gl::tex_t::make(3),
       gl::frame_buf_t::make(2),
+      3,
     };
+
+    for (int x = 0; x < 3; ++x) {
+      gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[x]);
+      gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, plane_format, width, height);
+    }
+
+    // buf[0]: Y as color attachment 0.
+    gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, nv12->buf[0]);
+    gl::ctx.FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, nv12->tex[0], 0);
+
+    GLenum y_attachment = GL_COLOR_ATTACHMENT0;
+    gl::ctx.DrawBuffers(1, &y_attachment);
+
+    const float y_black[] = {0.0f, 0.0f, 0.0f, 0.0f};
+    gl::ctx.ClearBufferfv(GL_COLOR, 0, y_black);
+
+    // buf[1]: U and V as color attachments 0 and 1, written in one pass by ConvertUV444.frag.
+    gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, nv12->buf[1]);
+    gl::ctx.FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, nv12->tex[1], 0);
+    gl::ctx.FramebufferTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, nv12->tex[2], 0);
+
+    GLenum uv_attachments[] {
+      GL_COLOR_ATTACHMENT0,
+      GL_COLOR_ATTACHMENT1
+    };
+    gl::ctx.DrawBuffers(2, uv_attachments);
+
+    const float uv_black[] = {0.5f, 0.5f, 0.5f, 0.5f};
+    gl::ctx.ClearBufferfv(GL_COLOR, 0, uv_black);
+    gl::ctx.ClearBufferfv(GL_COLOR, 1, uv_black);
+
+    gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
+    gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    gl_drain_errors;
+
+    return nv12;
+  }
+
+  /**
+   * @brief Create YUV textures to render into.
+   * @details Two-plane formats get a Y and a subsampled UV texture. Three-plane 4:4:4 formats get
+   *          three full-size textures (see create_yuv444_target()).
+   * @param width Width of the target frame.
+   * @param height Height of the target frame.
+   * @param format Format of the target frame.
+   * @return The new YUV target.
+   */
+  std::optional<nv12_t> create_target(int width, int height, AVPixelFormat format) {
+    const auto plane_count = av_pix_fmt_count_planes(format);
+    if (plane_count != 2 && plane_count != 3) {
+      BOOST_LOG(error) << "Unsupported target pixel format: "sv << format;
+      return std::nullopt;
+    }
 
     GLint y_format;
     GLint uv_format;
@@ -1057,6 +1113,24 @@ namespace egl {
       BOOST_LOG(error) << "Unsupported target pixel format: "sv << format;
       return std::nullopt;
     }
+
+    if (plane_count == 3) {
+      if (fmt_desc->log2_chroma_w || fmt_desc->log2_chroma_h) {
+        BOOST_LOG(error) << "Unsupported subsampled planar target pixel format: "sv << format;
+        return std::nullopt;
+      }
+
+      return create_yuv444_target(width, height, y_format);
+    }
+
+    nv12_t nv12 {
+      EGL_NO_DISPLAY,
+      EGL_NO_IMAGE,
+      EGL_NO_IMAGE,
+      gl::tex_t::make(2),
+      gl::frame_buf_t::make(2),
+      2,
+    };
 
     gl::ctx.BindTexture(GL_TEXTURE_2D, nv12->tex[0]);
     gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, y_format, width, height);
@@ -1102,6 +1176,9 @@ namespace egl {
 
     program[0].bind(color_matrix);
     program[1].bind(color_matrix);
+    if (yuv444) {
+      program[3].bind(color_matrix);
+    }
   }
 
   void sws_t::apply_output_lut(const std::shared_ptr<const img_descriptor_t::gamma_lut_t> &lut, std::uint64_t serial) {
@@ -1127,10 +1204,11 @@ namespace egl {
     output_lut_serial = serial;
   }
 
-  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex) {
+  std::optional<sws_t> sws_t::make(int in_width, int in_height, int out_width, int out_height, gl::tex_t &&tex, bool yuv444) {
     sws_t sws;
 
     sws.serial = std::numeric_limits<std::uint64_t>::max();
+    sws.yuv444 = yuv444;
 
     // Ensure aspect ratio is maintained
     auto scalar = std::fminf(out_width / (float) in_width, out_height / (float) in_height);
@@ -1220,6 +1298,32 @@ namespace egl {
 
       // Y - shader
       sws.program[0] = std::move(program.left());
+
+      if (sws.yuv444) {
+        const char *uv444_source = SUNSHINE_SHADERS_DIR "/ConvertUV444.frag";
+        auto shader_source = file_handler::read_file(uv444_source);
+        if (shader_source.empty()) {
+          BOOST_LOG(error) << "OpenGL shader source is missing, unreadable, or empty: ["sv << uv444_source << ']';
+          return std::nullopt;
+        }
+
+        auto uv444_shader = gl::shader_t::compile(shader_source, GL_FRAGMENT_SHADER);
+        gl_drain_errors;
+
+        if (uv444_shader.has_right()) {
+          BOOST_LOG(error) << uv444_source << ": "sv << uv444_shader.right();
+          return std::nullopt;
+        }
+
+        program = gl::program_t::link(compiled_sources[3].left(), uv444_shader.left());
+        if (program.has_right()) {
+          BOOST_LOG(error) << "GL linker: "sv << program.right();
+          return std::nullopt;
+        }
+
+        // 4:4:4 UV - shader
+        sws.program[3] = std::move(program.left());
+      }
     }
 
     auto loc_width_i = gl::ctx.GetUniformLocation(sws.program[1].handle(), "width_i");
@@ -1272,12 +1376,27 @@ namespace egl {
       gl::ctx.Uniform1i(lut_location, 1);
     }
 
+    if (sws.yuv444) {
+      gl::ctx.UseProgram(sws.program[3].handle());
+      const auto image_location = gl::ctx.GetUniformLocation(sws.program[3].handle(), "image");
+      const auto lut_location = gl::ctx.GetUniformLocation(sws.program[3].handle(), "output_lut");
+      if (image_location < 0 || lut_location < 0) {
+        BOOST_LOG(error) << "Couldn't bind RGB conversion texture uniforms"sv;
+        return std::nullopt;
+      }
+      gl::ctx.Uniform1i(image_location, 0);
+      gl::ctx.Uniform1i(lut_location, 1);
+    }
+
     sws.cursor_framebuffer = gl::frame_buf_t::make(1);
     sws.cursor_framebuffer.bind(&sws.tex[0], &sws.tex[1]);
     sws.copy_framebuffer = gl::frame_buf_t::make(1);
 
     sws.program[0].bind(sws.color_matrix);
     sws.program[1].bind(sws.color_matrix);
+    if (sws.yuv444) {
+      sws.program[3].bind(sws.color_matrix);
+    }
 
     gl::ctx.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
@@ -1331,7 +1450,9 @@ namespace egl {
     gl::ctx.BindTexture(GL_TEXTURE_2D, tex[0]);
     gl::ctx.TexStorage2D(GL_TEXTURE_2D, 1, gl_format, in_width, in_height);
 
-    return make(in_width, in_height, out_width, out_height, std::move(tex));
+    const bool yuv444 = av_pix_fmt_count_planes(format) == 3;
+
+    return make(in_width, in_height, out_width, out_height, std::move(tex), yuv444);
   }
 
   void sws_t::load_ram(platf::img_t &img) {
@@ -1399,7 +1520,61 @@ namespace egl {
     }
   }
 
+  /**
+   * @brief Render luma and full-resolution chroma (4:4:4) from the loaded image.
+   * @details fb[0] holds Y as color attachment 0. fb[1] holds U and V as color attachments 0 and 1.
+   *          Both passes use the full output viewport.
+   */
+  int sws_t::convert_yuv444(gl::frame_buf_t &fb) {
+    gl::ctx.ActiveTexture(GL_TEXTURE0);
+    gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
+
+    GLenum y_attachment = GL_COLOR_ATTACHMENT0;
+    GLenum uv_attachments[] {
+      GL_COLOR_ATTACHMENT0,
+      GL_COLOR_ATTACHMENT1
+    };
+
+    struct pass_t {
+      int program_index;
+      GLsizei attachment_count;
+      const GLenum *attachments;
+    };
+
+    const pass_t passes[] {
+      {0, 1, &y_attachment},
+      {3, 2, uv_attachments},
+    };
+
+    for (std::size_t x = 0; x < std::size(passes); ++x) {
+      gl::ctx.BindFramebuffer(GL_FRAMEBUFFER, fb[x]);
+      gl::ctx.DrawBuffers(passes[x].attachment_count, passes[x].attachments);
+
+#ifndef NDEBUG
+      auto status = gl::ctx.CheckFramebufferStatus(GL_FRAMEBUFFER);
+      if (status != GL_FRAMEBUFFER_COMPLETE) {
+        BOOST_LOG(error) << "Pass "sv << x << ": CheckFramebufferStatus() --> [0x"sv << util::hex(status).to_string_view() << ']';
+        return -1;
+      }
+#endif
+
+      gl::ctx.UseProgram(program[passes[x].program_index].handle());
+      gl::ctx.Viewport(offsetX, offsetY, out_width, out_height);
+      gl::ctx.DrawArrays(GL_TRIANGLES, 0, 3);
+    }
+
+    gl::ctx.BindTexture(GL_TEXTURE_2D, 0);
+
+    gl::ctx.Flush();
+
+    return 0;
+  }
+
   int sws_t::convert(gl::frame_buf_t &fb) {
+    if (yuv444) {
+      return convert_yuv444(fb);
+    }
+
     gl::ctx.ActiveTexture(GL_TEXTURE0);
     gl::ctx.BindTexture(GL_TEXTURE_2D, loaded_texture);
 
