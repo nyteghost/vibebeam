@@ -358,6 +358,12 @@ if(SUNSHINE_TEST_PYTHON_EXECUTABLE)
         COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
             "${CMAKE_CURRENT_LIST_DIR}/unit/test_ffmpeg_package_pin.py")
     set_tests_properties(test_component_ffmpeg_package_pin PROPERTIES LABELS "component" TIMEOUT 60)
+
+    add_test(NAME test_component_speedtest_routes
+        COMMAND "${SUNSHINE_TEST_PYTHON_EXECUTABLE}"
+            "${CMAKE_CURRENT_LIST_DIR}/unit/test_speedtest_routes.py"
+            "${SUNSHINE_TEST_REPOSITORY_ROOT}")
+    set_tests_properties(test_component_speedtest_routes PROPERTIES LABELS "component" TIMEOUT 30)
 endif()
 
 if(WIN32)
@@ -478,6 +484,16 @@ sunshine_add_test_target(
         "${CMAKE_CURRENT_LIST_DIR}/unit/test_mic_mixer.cpp"
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_mixer.cpp"
     LINK_LIBRARIES GTest::gtest Opus::opus
+)
+
+sunshine_add_test_target(
+    NAME test_fast_speedtest
+    CATEGORY fast
+    TEST_SOURCES
+        "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
+        "${CMAKE_CURRENT_LIST_DIR}/unit/test_speedtest.cpp"
+    PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/speedtest.cpp"
+    LINK_LIBRARIES GTest::gtest
 )
 
 sunshine_add_test_target(

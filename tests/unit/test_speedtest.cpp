@@ -1,0 +1,143 @@
+/**
+ * @file tests/unit/test_speedtest.cpp
+ * @brief Test src/speedtest.*.
+ */
+#include <src/speedtest.h>
+
+#include "../tests_common.h"
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+#include <thread>
+
+using namespace std::chrono_literals;
+
+TEST(SpeedtestParse, ParseDownBytes) {
+  EXPECT_EQ(speedtest::parse_down_bytes("1048576"), 1048576u);
+  EXPECT_EQ(speedtest::parse_down_bytes(""), std::nullopt);
+  EXPECT_EQ(speedtest::parse_down_bytes("0"), std::nullopt);
+  EXPECT_EQ(speedtest::parse_down_bytes("-5"), std::nullopt);
+  EXPECT_EQ(speedtest::parse_down_bytes("abc"), std::nullopt);
+  EXPECT_EQ(speedtest::parse_down_bytes("999999999999"), speedtest::down_max_bytes);
+}
+
+TEST(SpeedtestAdmission, AdmissionStreamingWins) {
+  speedtest::admission_t a;
+  EXPECT_EQ(a.try_begin(1, "a"), speedtest::admission_e::streaming);
+  EXPECT_EQ(a.try_begin(0, "a"), speedtest::admission_e::ok);
+  EXPECT_EQ(a.try_begin(0, "b"), speedtest::admission_e::busy);
+  EXPECT_EQ(a.try_begin(1, "b"), speedtest::admission_e::streaming);
+}
+
+TEST(SpeedtestAdmission, AdmissionSameClientShares) {
+  speedtest::admission_t a;
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(a.try_begin(0, "a"), speedtest::admission_e::ok);
+  }
+  for (int i = 0; i < 4; ++i) {
+    EXPECT_EQ(a.try_begin(0, "b"), speedtest::admission_e::busy);
+    a.end("a");
+  }
+  EXPECT_EQ(a.try_begin(0, "b"), speedtest::admission_e::ok);
+}
+
+TEST(SpeedtestAdmission, AdmissionReleasesOnEnd) {
+  speedtest::admission_t a;
+  EXPECT_EQ(a.try_begin(0, "a"), speedtest::admission_e::ok);
+  a.end("zzz");
+  EXPECT_EQ(a.try_begin(0, "b"), speedtest::admission_e::busy);
+  a.end("a");
+  EXPECT_EQ(a.try_begin(0, "b"), speedtest::admission_e::ok);
+}
+
+TEST(SpeedtestRate, RateMeterIgnoresWarmup) {
+  auto t0 = std::chrono::steady_clock::now();
+  speedtest::rate_meter_t m(t0, 1s);
+  m.add(10'000'000, t0 + 500ms);
+  m.add(6'000'000, t0 + 2s);
+  m.add(6'000'000, t0 + 3s);
+  auto r = m.mbps(t0 + 3s);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_NEAR(*r, 48.0, 0.01);
+}
+
+TEST(SpeedtestRate, RateMeterFallsBackWhenOnlyWarmup) {
+  auto t0 = std::chrono::steady_clock::now();
+  speedtest::rate_meter_t m(t0, 1s);
+  m.add(1'000'000, t0 + 500ms);
+  auto r = m.mbps(t0 + 2s);
+  ASSERT_TRUE(r.has_value());
+  EXPECT_NEAR(*r, 4.0, 0.01);
+}
+
+TEST(SpeedtestRate, RateMeterNoBytes) {
+  auto t0 = std::chrono::steady_clock::now();
+  speedtest::rate_meter_t m(t0, 1s);
+  EXPECT_EQ(m.mbps(t0 + 6s), std::nullopt);
+}
+
+TEST(SpeedtestPayload, PayloadIsNotZeros) {
+  const auto &p = speedtest::payload();
+  EXPECT_LT(std::count(p.begin(), p.end(), 0), 1024);
+}
+
+TEST(SpeedtestInternet, InternetTestUsesFakeTransfer) {
+  const speedtest::transfer_fn fake = [](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
+    if (upload) {
+      return;
+    }
+    std::this_thread::sleep_for(1100ms);
+    on_bytes(12'000'000);
+    std::this_thread::sleep_until(deadline);
+  };
+  const auto result = speedtest::run_internet_test(fake, 2s);
+  ASSERT_TRUE(result.down_mbps.has_value());
+  EXPECT_NEAR(*result.down_mbps, 96.0, 96.0 * 0.15);
+  EXPECT_EQ(result.up_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("upload"), std::string::npos);
+  EXPECT_EQ(result.error.find("download"), std::string::npos);
+}
+
+TEST(SpeedtestInternet, ThrowingTransferIsReportedNotPropagated) {
+  const speedtest::transfer_fn fake = [](bool, std::chrono::steady_clock::time_point, const std::function<void(std::uint64_t)> &) {
+    throw std::runtime_error("boom");
+  };
+  const auto result = speedtest::run_internet_test(fake, 1s);
+  EXPECT_EQ(result.down_mbps, std::nullopt);
+  EXPECT_EQ(result.up_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("download"), std::string::npos);
+  EXPECT_NE(result.error.find("upload"), std::string::npos);
+}
+
+TEST(SpeedtestInternet, TransferThatThrowsAfterBytesHasNoRate) {
+  const speedtest::transfer_fn fake = [](bool upload, std::chrono::steady_clock::time_point, const std::function<void(std::uint64_t)> &on_bytes) {
+    on_bytes(1000);
+    if (!upload) {
+      throw std::runtime_error("HTTP 403");
+    }
+  };
+  const auto result = speedtest::run_internet_test(fake, 1s);
+  EXPECT_EQ(result.down_mbps, std::nullopt);
+  EXPECT_NE(result.error.find("download: HTTP 403"), std::string::npos);
+  EXPECT_TRUE(result.up_mbps.has_value());
+}
+
+TEST(SpeedtestInternetGate, AllowsOneHolderAtATime) {
+  speedtest::internet_gate_t gate;
+  EXPECT_TRUE(gate.try_enter());
+  EXPECT_FALSE(gate.try_enter());
+  gate.leave();
+  EXPECT_TRUE(gate.try_enter());
+}
+
+TEST(SpeedtestInternetGate, HolderReleasesOnDestruction) {
+  speedtest::internet_gate_t gate;
+  {
+    speedtest::internet_gate_holder_t holder {gate};
+    EXPECT_TRUE(holder.entered());
+    speedtest::internet_gate_holder_t second {gate};
+    EXPECT_FALSE(second.entered());
+  }
+  EXPECT_TRUE(gate.try_enter());
+}

@@ -158,6 +158,8 @@ set(SUNSHINE_TARGET_FILES
         "${CMAKE_SOURCE_DIR}/src/audio.cpp"
         "${CMAKE_SOURCE_DIR}/src/mic_mixer.cpp"
         "${CMAKE_SOURCE_DIR}/src/mic_mixer.h"
+        "${CMAKE_SOURCE_DIR}/src/speedtest.cpp"
+        "${CMAKE_SOURCE_DIR}/src/speedtest.h"
         "${CMAKE_SOURCE_DIR}/src/mic_protocol.cpp"
         "${CMAKE_SOURCE_DIR}/src/mic_protocol.h"
         "${CMAKE_SOURCE_DIR}/src/mic_redirect.cpp"
