@@ -88,22 +88,34 @@ avoid packed byte-order pitfalls.
 
 ### Pixel formats
 
-- Add `platf::pix_fmt_e::yuv444p` (8-bit planar 4:4:4). Update `from_pix_fmt()` and any exhaustive
-  switches the compiler flags.
+- Add `platf::pix_fmt_e::yuv444p` (8-bit planar 4:4:4). Update `from_pix_fmt()` and the
+  `_CONVERT` list next to it (`src/platform/common.h` ~444), `map_pix_fmt()` (`src/video.cpp` ~7994:
+  `AV_PIX_FMT_YUV444P → yuv444p`). `map_pix_fmt` has a `default:`, so the compiler will not flag it.
+  Also update any exhaustive switches the compiler does flag.
 - `nvenc_format_from_sunshine_format()`: `yuv444p → NV_ENC_BUFFER_FORMAT_YUV444`. The existing
   `yuv444p16 → NV_ENC_BUFFER_FORMAT_YUV444_10BIT` mapping stays. Windows keeps using `ayuv` and is
   unaffected.
 - AVPixelFormat used for GL target sizing in the native backend: `yuv444p → AV_PIX_FMT_YUV444P`,
   `yuv444p16 → AV_PIX_FMT_YUV444P16`. These are 16-bit containers with the value in the high bits,
   which matches how P010 is handled today through R16 targets. `YUV444_10BIT` expects the same
-  MSB-aligned 16-bit samples.
+  MSB-aligned 16-bit samples. *(Settled from the builder check.)* The shaders are not depth-aware.
+  They write normalized floats, so an R16 target stores `value × 65535`, which is MSB-aligned.
+  Range and limited/full scaling come from the color matrix (`apply_colorspace`, driven by
+  `colorspace.bit_depth`), not from the AVPixelFormat depth. The AVPixelFormat depth only picks
+  R8 or R16 in `create_target()` (`depth <= 8` or `<= 16`), so `YUV444P16`'s depth of 16 behaves
+  like P010's depth of 10.
 
 ### GL conversion (`src/platform/linux/graphics.cpp`, shaders in `src_assets/linux/assets/shaders/opengl/`)
 
 - `create_target()` builds one texture and framebuffer per plane of the format
   (`av_pix_fmt_count_planes`). NV12/P010 keep two planes exactly as today. YUV444P and YUV444P16
-  get three full-size planes, R8 or R16 each, cleared to Y = 0 and U = V = 0.5. The `nv12_t` type
-  may stay or be renamed. The builder must not change behaviour for two-plane formats.
+  get three full-size planes, R8 or R16 each, cleared to Y = 0 and U = V = 0.5. Today
+  `create_target()` hard-codes two of everything (`gl::tex_t::make(2)`, `frame_buf_t::make(2)`,
+  `GL_COLOR_ATTACHMENT0/1`), and `nv12_t` (`graphics.h` ~225) is also built by `import_target()`
+  (`graphics.cpp` ~977) and used by the legacy FFmpeg class in `cuda.cpp` (~496–580, `y_res`/`uv_res`,
+  `resources[2]` at ~539). *My call:* `nv12_t` gets a plane count (2 or 3) and arrays sized to 3.
+  `import_target()` and the legacy class keep building and using exactly two planes, unchanged. The
+  builder must not change behaviour for two-plane formats.
 - `sws_t` gains a 4:4:4 mode, chosen when it is created from the target format:
   - Y pass: unchanged (`ConvertY.frag`).
   - Chroma: full-size U and V, one RGB sample per output pixel with no averaging. Each sample goes
@@ -111,7 +123,12 @@ avoid packed byte-order pitfalls.
     two color attachments, or one pass per plane, is the builder's call. Every chroma viewport is
     full size, not `/(x+1)`.
   - `blank()` and the `program[]` indices used for the cursor (`program[2]`) must keep working.
-    Expand the program array or index it however is cleanest.
+    Today index 0 is Y, 1 is UV and 2 is the cursor, and `convert()` loops `x < 2` with a
+    `/(x+1)` viewport. The color-matrix binds (~1103, ~1279) and the `width_i` uniform setup
+    (~1225, only for `ConvertUV`) assume that layout. *My call:* keep 0, 1 and 2 as they are, and add
+    the 4:4:4 chroma program(s) at new indices (3, and 4 if per-plane). Bind the color matrix and the
+    `image`/`output_lut` uniforms on them the same way. The 4:4:4 chroma shader does not need
+    `width_i`. `convert()` chooses its pass list from the mode.
 - In 4:2:0 mode the shaders, the number of passes and the uniforms are unchanged.
 
 ### NVENC input (`src/nvenc/nvenc_cuda.cpp`)
@@ -126,11 +143,17 @@ avoid packed byte-order pitfalls.
 
 - `init()`: accept `yuv444p` and `yuv444p16` and map them to the AVPixelFormats above. Register one
   `CUgraphicsResource` per target plane (two or three) rather than fixed `y_res` and `uv_res`.
-- `convert()`: map all registered planes in one `graphics_mapping_t` call. Copy each plane with the
+- `convert()` (~849, currently `resources[2]`): map all registered planes in one `graphics_mapping_t` call. Copy each plane with the
   generalized offset, width and height, derived from `av_pix_fmt_desc_get(sw_format)` and the plane
   count, so the 4:2:0 arithmetic is unchanged.
-- Put the per-plane offset, width and height arithmetic in a small pure helper, for example
-  `nvenc_plane_layout(sw_format, width, height, pitch)`, so it can be unit tested without a GPU.
+- Put the per-plane offset, width and height arithmetic in a small pure helper, so it can be unit
+  tested without a GPU. *My call:* make it a header-only helper in `src/nvenc/` keyed on
+  `NV_ENC_BUFFER_FORMAT` (no CUDA, GL or FFmpeg includes), for example
+  `nvenc::plane_layout(NV_ENC_BUFFER_FORMAT, width, height, pitch)`. It returns the plane count and,
+  per plane, the offset, width in bytes and rows, plus total allocation rows. Both
+  `nvenc_cuda.cpp` (allocation) and `cuda.cpp` (copies) use it. Its tests go in the existing
+  `test_nvenc_api.cpp` target (`tests/CMakeLists.txt` ~628), which has no product sources, or in a
+  sibling file in the same target.
 
 ### Encoder declaration and probing (`src/video.cpp`)
 
@@ -142,8 +165,22 @@ avoid packed byte-order pitfalls.
 - Check that a failed 4:4:4 probe tears the encoder down cleanly
   (`prepare_to_destroy`/`OWNER_THREAD_TEARDOWN`). Probe failures are expected here; AV1 4:4:4 on Ampere
   always fails.
-- The probe's 10-bit 4:4:4 test runs only after HDR 4:2:0 has succeeded. On capture backends that
-  reject HDR (stock Gamescope), 10-bit 4:4:4 is simply not advertised. That is acceptable.
+- *Settled from the builder check.* HEVC and AV1 4:4:4 (8-bit as well as 10-bit) are probed only
+  inside the "HDR accepted" branch (`video.cpp` ~7322–7382). If the capture backend rejects HDR,
+  the else branch clears `hevc[YUV444]` too, so only H.264 4:4:4 would be advertised. *My call:*
+  leave this shared probe code (Windows uses it too) unchanged. On the owner's host the HDR probe
+  passes: the 2026-12-12 journal shows the probe creating a 10-bit HEVC encoder, and real sessions
+  use KMS capture with the native backend. So H.264 and HEVC 4:4:4 are both reachable there. A
+  separate SDR HEVC 4:4:4 probe for HDR-less backends (stock Gamescope) is a possible follow-up.
+- Only KMS capture reaches the native backend. `make_nvenc_encode_device` is overridden only in
+  `kmsgrab.cpp` (~2358) and the CUDA probe/black display (`cuda.cpp` ~973). KWin, PipeWire and wlr
+  capture use FFmpeg paths and are out of scope. The owner's sessions log
+  `Screencasting with KMS` followed by `NvEnc: experimental native CUDA backend initialized`.
+- Fallback: the encoder list on Linux+CUDA is `nvenc` then `nvenc_legacy` (`video.cpp` ~2719). The
+  advertised capabilities come from whichever encoder the probe picked. If `nvenc_legacy` is picked,
+  for example because native init failed, it lacks `YUV444_SUPPORT`, so 4:4:4 is not advertised and
+  the client never asks for it. No session can end up on legacy 4:2:0 while the client believes
+  it has 4:4:4.
 
 ## Testing
 
@@ -178,6 +215,16 @@ On the real host (this PC, owner present), recorded in the PR:
 - Installing for live testing uses the local pacman package recipe
   (`_knowledge/Projects/vibebeam/notes/2026-12-11-speedtest-and-local-package.md`). Installing stops
   the host, so the owner must not be streaming in when it happens.
+
+## Calls made after the builder check
+
+- Keep the shared HEVC/AV1 4:4:4 probe structure (see Encoder declaration and probing).
+- `nv12_t` gets a plane count; two-plane users are unchanged.
+- New program indices for 4:4:4 chroma; 0, 1 and 2 keep their meaning.
+- Header-only `nvenc::plane_layout` helper, tested in the existing `test_nvenc_api` target.
+- Hardware check: there is no GPU test before the owner-present run. The plan does that run as soon
+  as the backend compiles, before the polishing work. It checks the probe's `yuv444=[…]` line
+  and one 4:4:4 session, so a wrong NVENC plane-layout guess shows up early.
 
 ## Left to the builder
 
