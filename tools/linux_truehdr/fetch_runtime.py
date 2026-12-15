@@ -2,6 +2,7 @@
 """Fetch the pinned NVIDIA Linux TrueHDR runtime without installing Python packages."""
 import argparse
 import hashlib
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -11,6 +12,31 @@ import zipfile
 WHEEL = 'nvidia_vfx-0.2.0.0-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl'
 SHA256 = '0252866a7b798a6f92c8543443d88f716e8c5bbc6a7ddd77a2754728dada9fa8'
 URL = 'https://pypi.nvidia.com/nvidia-vfx/' + WHEEL
+DOWNLOAD_TIMEOUT = 600  # seconds for connection, redirects and the entire body
+
+
+def download(wheel):
+    with urllib.request.urlopen(URL, timeout=60) as response, wheel.open('wb') as out:
+        while chunk := response.read(1024 * 1024):
+            out.write(chunk)
+
+
+def download_with_deadline(wheel):
+    # A socket timeout cannot stop a trickle inside one read, or a stuck resolver.
+    # This single-threaded Linux CLI keeps staging and cleanup in the parent.
+    worker = multiprocessing.get_context('fork').Process(target=download, args=(wheel,))
+    worker.start()
+    try:
+        worker.join(DOWNLOAD_TIMEOUT)
+        if worker.exitcode is None:
+            raise TimeoutError(f'TrueHDR download exceeded {DOWNLOAD_TIMEOUT}s; use --wheel for a local copy')
+        if worker.exitcode != 0:
+            raise RuntimeError(f'TrueHDR download failed (exit {worker.exitcode})')
+    finally:
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+        worker.close()
 
 
 def main():
@@ -27,9 +53,7 @@ def main():
         wheel = args.wheel
         if wheel is None:
             wheel = tmp / WHEEL
-            with urllib.request.urlopen(URL, timeout=60) as response, wheel.open('wb') as out:
-                while chunk := response.read(1024 * 1024):
-                    out.write(chunk)
+            download_with_deadline(wheel)
         with wheel.open('rb') as stream:
             digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if digest != SHA256:
