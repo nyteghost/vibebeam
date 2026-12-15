@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -121,6 +123,57 @@ TEST(SpeedtestInternet, TransferThatThrowsAfterBytesHasNoRate) {
   EXPECT_EQ(result.down_mbps, std::nullopt);
   EXPECT_NE(result.error.find("download: HTTP 403"), std::string::npos);
   EXPECT_TRUE(result.up_mbps.has_value());
+}
+
+TEST(SpeedtestInternet, ShutdownDrainsEitherDirectionAndClosesAdmission) {
+  for (bool block_upload : {false, true}) {
+    SCOPED_TRACE(block_upload);
+    std::promise<void> entered;
+    auto ready = entered.get_future();
+    auto response = std::make_shared<int>(0);
+    std::weak_ptr<int> pending = response;
+    int directions = 0;
+    bool cancelled = false;
+    speedtest::internet_worker_t worker;
+    ASSERT_TRUE(worker.start([&, response](std::stop_token stop) {
+      speedtest::run_internet_test([&](bool upload, auto deadline, const auto &) {
+        ++directions;
+        if (upload != block_upload) return;
+        std::promise<void> wake;
+        auto signal = wake.get_future();
+        std::stop_callback interrupt(stop, [&] { wake.set_value(); });
+        entered.set_value();
+        cancelled = signal.wait_until(deadline) == std::future_status::ready;
+      }, 3s, stop);
+    }));
+    response.reset();
+    ASSERT_EQ(ready.wait_for(2s), std::future_status::ready);
+    EXPECT_FALSE(pending.expired());
+    EXPECT_FALSE(worker.start([](std::stop_token) {}));
+    const auto before = std::chrono::steady_clock::now();
+    worker.stop();
+    EXPECT_LT(std::chrono::steady_clock::now() - before, 1s);
+    EXPECT_TRUE(cancelled);
+    EXPECT_EQ(directions, block_upload ? 2 : 1);
+    EXPECT_TRUE(pending.expired());
+    EXPECT_FALSE(worker.start([](std::stop_token) {}));
+    speedtest::internet_gate_holder_t next {speedtest::internet_gate()};
+    EXPECT_TRUE(next.entered());
+  }
+}
+
+TEST(SpeedtestInternet, CompletedWorkerCanServeAnotherTest) {
+  int completed = 0;
+  speedtest::internet_worker_t worker;
+  for (int i = 0; i < 2; ++i) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!worker.start([&](std::stop_token) { ++completed; })) {
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+      std::this_thread::sleep_for(1ms);
+    }
+  }
+  worker.stop();
+  EXPECT_EQ(completed, 2);
 }
 
 TEST(SpeedtestInternetGate, AllowsOneHolderAtATime) {
