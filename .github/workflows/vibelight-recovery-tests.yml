@@ -1,0 +1,21 @@
+name: Restricted host recovery tests
+on:
+  push:
+    paths:
+      - 'packaging/linux/vibelight-recover'
+      - 'tests/unit/platform/linux/test_vibelight_recovery.py'
+      - '.github/workflows/vibelight-recovery-tests.yml'
+  pull_request:
+    paths:
+      - 'packaging/linux/vibelight-recover'
+      - 'tests/unit/platform/linux/test_vibelight_recovery.py'
+      - '.github/workflows/vibelight-recovery-tests.yml'
+permissions:
+  contents: read
+jobs:
+  protocol:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: python3 -B tests/unit/platform/linux/test_vibelight_recovery.py
