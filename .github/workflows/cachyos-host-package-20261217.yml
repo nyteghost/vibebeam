@@ -1,0 +1,27 @@
+name: CachyOS host package (pinned master)
+permissions: {}
+on:
+  push:
+    branches:
+      - build/cachyos-host-20261217-3e31063
+    paths:
+      - .github/workflows/cachyos-host-package-20261217.yml
+  workflow_dispatch:
+
+concurrency:
+  group: cachyos-host-20261217-3e31063
+  cancel-in-progress: false
+
+jobs:
+  arch:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-archlinux.yml
+    with:
+      release_commit: 3e31063bcc0c69453e06e7745051043e5499d246
+      release_version: 2.0.1-beta-host-download
+      validation_only: true
+      build_tests: true
+      use_self_hosted: false
+      artifact_retention_days: 14
+      cache_namespace: host-linux-v1
