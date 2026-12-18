@@ -1,0 +1,106 @@
+#!/usr/bin/python3 -I
+"""Opt-in OpenSSH forced-command adapter for Vibelight's recovery protocol."""
+# SPDX-License-Identifier: GPL-3.0-or-later
+import fcntl
+import os
+import stat
+import subprocess
+import sys
+
+CONTROLLER = "vibepollo-session-controller.service"
+HOST = "vibepollo.service"
+HELPER = "/usr/local/libexec/vibelight-recover"
+LOCK = "/run/vibelight-recovery.lock"
+ENV = {"PATH": "/usr/bin", "LANG": "C", "LC_ALL": "C"}
+ACTIVE, INACTIVE, TRANSITION, UNKNOWN, DENIED = 0, 10, 11, 12, 126
+
+
+def unit_state(unit):
+    try:
+        result = subprocess.run(
+            ["/usr/bin/systemctl", "show", "--property=LoadState",
+             "--property=ActiveState", "--", unit],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, timeout=4, env=ENV,
+            check=True,
+        )
+        values = dict(line.split("=", 1) for line in result.stdout.splitlines())
+        if values.get("LoadState") != "loaded":
+            return UNKNOWN
+        state = values.get("ActiveState")
+        if state == "active":
+            return ACTIVE
+        if state in ("activating", "deactivating", "reloading", "refreshing"):
+            return TRANSITION
+        if state in ("inactive", "failed"):
+            return INACTIVE
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return UNKNOWN
+
+
+def status():
+    states = (unit_state(CONTROLLER), unit_state(HOST))
+    # Unknown or transitioning units must never be treated as safe to restart.
+    for state in (UNKNOWN, TRANSITION, INACTIVE):
+        if state in states:
+            return state
+    return ACTIVE
+
+
+def restart_controller():
+    if os.geteuid() != 0:
+        return DENIED
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                return UNKNOWN
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return TRANSITION
+            current = status()
+            if current not in (ACTIVE, INACTIVE):
+                return current
+            # Only the controller owns the ordered host/broker/GPU drain.
+            # Never start the machine host directly or force-kill anything.
+            # On timeout the systemd job may still be running; do not retry.
+            result = subprocess.run(
+                ["/usr/bin/systemctl", "restart", CONTROLLER],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=65, env=ENV, check=False,
+            )
+            return ACTIVE if result.returncode == 0 else UNKNOWN
+        finally:
+            os.close(fd)
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN
+
+
+def dispatch(args, original):
+    # The only root entry point is the exact sudoers-authorized argument.
+    if args == ["--restart"]:
+        return restart_controller()
+    if args or os.geteuid() == 0:
+        return DENIED
+    if original == "vibelight-status":
+        return status()
+    if original != "vibelight-recover":
+        return DENIED
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "--", HELPER, "--restart"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, env=ENV, timeout=75, check=False,
+        )
+        return result.returncode if result.returncode in (
+            ACTIVE, INACTIVE, TRANSITION, UNKNOWN, DENIED) else UNKNOWN
+    except (OSError, subprocess.SubprocessError):
+        return UNKNOWN
+
+
+if __name__ == "__main__":
+    sys.exit(dispatch(sys.argv[1:], os.environ.get("SSH_ORIGINAL_COMMAND", "")))
