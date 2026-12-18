@@ -1,0 +1,27 @@
+name: CachyOS host package (December 17 master + build fix)
+permissions: {}
+on:
+  push:
+    branches:
+      - build/cachyos-host-20261217-3e31063
+    paths:
+      - .github/workflows/cachyos-host-package-20261217.yml
+  workflow_dispatch:
+
+concurrency:
+  group: cachyos-host-20261217-3e31063
+  cancel-in-progress: false
+
+jobs:
+  arch:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-archlinux.yml
+    with:
+      release_commit: f3fcc38f34bbb913ed0a0a645df599ba34a7c8f2
+      release_version: 2.0.1-beta-host-download
+      validation_only: true
+      build_tests: true
+      use_self_hosted: false
+      artifact_retention_days: 14
+      cache_namespace: host-linux-v1

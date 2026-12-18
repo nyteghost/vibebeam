@@ -210,6 +210,7 @@ pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 set(_sunshine_test_boost_components
     algorithm
     asio
+    container
     crc
     format
     function
@@ -483,7 +484,7 @@ sunshine_add_test_target(
         "${CMAKE_CURRENT_LIST_DIR}/tests_main.cpp"
         "${CMAKE_CURRENT_LIST_DIR}/unit/test_mic_mixer.cpp"
     PRODUCT_SOURCES "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_mixer.cpp"
-    LINK_LIBRARIES GTest::gtest Opus::opus
+    LINK_LIBRARIES GTest::gtest Opus::opus Boost::container
 )
 
 sunshine_add_test_target(
@@ -506,7 +507,7 @@ sunshine_add_test_target(
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_protocol.cpp"
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/mic_mixer.cpp"
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/src/crypto.cpp"
-    LINK_LIBRARIES GTest::gtest nlohmann_json::nlohmann_json OpenSSL::Crypto Opus::opus
+    LINK_LIBRARIES GTest::gtest nlohmann_json::nlohmann_json OpenSSL::Crypto Opus::opus Boost::container
 )
 
 if(SUNSHINE_TEST_ENABLE_COMPONENT)
