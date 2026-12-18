@@ -36,7 +36,7 @@ def extract(text, name, index):
     return found[min(index, len(found) - 1)]
 
 def helpers(path, index):
-    text = path.read_text().replace('%%', '%').replace(BRAND, 'vibeshine').replace(BRAND.upper(), 'VIBESHINE').replace(BRAND.capitalize(), 'Vibeshine')
+    text = path.read_text().replace('%%', '%').replace(BRAND, 'vibeshine').replace(BRAND.upper(), 'VIBESHINE').replace(BRAND.capitalize(), 'Vibeshine').replace('Vibebeam', 'Vibeshine')
     if index == 2:
         # RPM preun scopes the read-only unit/cgroup probes by name.
         text = text.replace('vibeshine_preun_unit_is_quiescent', 'vibeshine_unit_is_quiescent').replace('vibeshine_preun_cgroup_is_quiescent', 'vibeshine_cgroup_is_quiescent')
@@ -44,7 +44,7 @@ def helpers(path, index):
     return definitions
 
 def postinstall_caller(path, label, fixture, configure_failed=False):
-    text = path.read_text().replace('%%', '%').replace(BRAND, 'vibeshine').replace(BRAND.upper(), 'VIBESHINE').replace(BRAND.capitalize(), 'Vibeshine')
+    text = path.read_text().replace('%%', '%').replace(BRAND, 'vibeshine').replace(BRAND.upper(), 'VIBESHINE').replace(BRAND.capitalize(), 'Vibeshine').replace('Vibebeam', 'Vibeshine')
     if label == 'Arch':
         function = re.search(r'^do_install_prelogin\(\) \{\n.*?^\}', text, re.M | re.S).group()
         if configure_failed:
