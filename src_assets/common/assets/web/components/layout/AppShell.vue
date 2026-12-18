@@ -67,7 +67,7 @@ const statusText = computed(() => {
   if (system.health === 'unknown') return t('ui.settings.linux.states.unknown');
   if (system.health === 'warning') return t('ui.status.needs_attention');
   if (system.health === 'streaming') return t('ui.status.streaming');
-  return t('ui.status.ready');
+  return route.path === '/doctor' ? t('ui.doctor.last_ready') : t('ui.status.ready');
 });
 const statusIcon = computed(() => {
   if (system.health === 'unknown') return 'info';

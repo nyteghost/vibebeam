@@ -47,6 +47,37 @@ test('doctor distinguishes configured capture and unknown network without mutati
   expect(state.mutations).toEqual([]);
 });
 
+test('Doctor distinguishes the last host check from partial, failed and recovered snapshots', async ({ page }) => {
+  const state = await host(page);
+  await page.goto('/v2/doctor');
+  const status = page.locator('.doctor-page > [role="status"]');
+  const run = page.getByRole('button', { name: 'Run checks again' });
+  const lastReady = 'Last host check: Ready';
+  await expect(status).toContainText('2 remain unknown');
+  await expect(page.locator('.workspace-status__summary strong')).toHaveText(lastReady);
+  await expect(page.locator('.host-health strong')).toHaveText(lastReady);
+  await expect(status).not.toContainText(/couldn.t/i);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.mobile-status')).toHaveText(lastReady);
+  state.session = { ...idle, activeSessions: '0' };
+  await run.focus();
+  await page.keyboard.press('Enter');
+  await expect(status).toContainText('Some host data couldn’t be verified.');
+  await expect(page.locator('[data-check="api"]')).toHaveAttribute('data-state', 'reported');
+  state.failed = true;
+  await run.click();
+  await expect(status).toContainText('Couldn’t verify host status.');
+  await expect(status).toContainText('8 remain unknown');
+  await expect(status).not.toContainText('SECRET');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  state.failed = false;
+  state.session = idle;
+  await run.click();
+  await expect(status).toContainText('2 remain unknown');
+  await expect(status).not.toContainText(/couldn.t/i);
+  expect(state.mutations).toEqual([]);
+});
+
 test('a failed refresh replaces older positive evidence with unknown results', async ({ page }) => {
   const state = await host(page);
   await page.goto('/v2/doctor');

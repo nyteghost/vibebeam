@@ -97,3 +97,10 @@ export function doctorSupportSummary(report: DoctorReport): string {
     limits: ['host-snapshot-only', 'nvenc-backend-unverified', 'client-network-unverified', 'no-package-version-check'],
   }, null, 2);
 }
+
+export function doctorVerification(report: DoctorReport): 'complete' | 'partial' | 'unverified' {
+  const verified = report.checks.filter(check =>
+    (check.id === 'api' || check.id === 'sessions') && check.state !== 'unknown'
+  ).length;
+  return verified === 2 ? 'complete' : verified === 1 ? 'partial' : 'unverified';
+}

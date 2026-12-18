@@ -1,6 +1,9 @@
 {
   "ui": {
     "doctor": {
+      "last_ready": "Last host check: Ready",
+      "partial": "Some host data couldn’t be verified.",
+      "unverified": "Couldn’t verify host status.",
       "title": "Connection Doctor",
       "description": "Read-only host checks with evidence, limits and next steps.",
       "scope": "This checks current host snapshots only. It does not start capture, probe an encoder, restart services, change quality or remove displays. Results are a snapshot; run again after making changes.",

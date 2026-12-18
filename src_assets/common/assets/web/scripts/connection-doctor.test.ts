@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildDoctorReport, doctorSupportSummary } from '../utils/connectionDoctor.ts';
+import { buildDoctorReport, doctorSupportSummary, doctorVerification } from '../utils/connectionDoctor.ts';
 
 const idle = { status: true, activeSessions: 0, appRunning: false, paused: false, lastEncoderProbeFailed: false };
 const metadata = {
@@ -10,6 +10,19 @@ const metadata = {
   virtual_display: { capable: true, ready: true },
 };
 const check = (meta: unknown, session: unknown, id: string) => buildDoctorReport(meta, session, 1000).checks.find((row) => row.id === id)!;
+
+test('Doctor verification follows only the two host replies, including recovery', () => {
+  const state = (meta: unknown, session: unknown) => doctorVerification(buildDoctorReport(meta, session, 1000));
+  // Network and client compatibility always remain unknown in a host snapshot.
+  assert.equal(state(metadata, idle), 'complete');
+  assert.equal(state(null, null), 'unverified');
+  assert.equal(state({ status: false }, { ...idle, activeSessions: '0' }), 'unverified');
+  assert.equal(state(metadata, null), 'partial');
+  assert.equal(state(null, idle), 'partial');
+  assert.equal(state(metadata, { ...idle, appRunning: 0 }), 'partial');
+  assert.equal(state(metadata, { ...idle, lastEncoderProbeFailed: true }), 'complete');
+  assert.equal(state(metadata, idle), 'complete');
+});
 
 test('configuration is distinguished from observed KMS capture', () => {
   assert.equal(check(metadata, idle, 'capture').detail, 'capture_configured');

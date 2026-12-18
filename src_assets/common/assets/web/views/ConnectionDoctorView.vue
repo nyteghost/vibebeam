@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useI18n } from 'vue-i18n';
 import { apiGet } from '@/api/client';
 import { AppButton, PageHeader, StatusBadge, type StatusTone } from '@/components/ui';
-import { buildDoctorReport, doctorSupportSummary, type DoctorReport, type DoctorState } from '@/utils/connectionDoctor';
+import { buildDoctorReport, doctorSupportSummary, doctorVerification, type DoctorReport, type DoctorState } from '@/utils/connectionDoctor';
 
 const { t, locale } = useI18n();
 const report = ref<DoctorReport | null>(null);
@@ -13,6 +13,7 @@ const summaryArea = ref<HTMLTextAreaElement | null>(null);
 let controller: AbortController | null = null;
 let disposed = false;
 const tones: Record<DoctorState, StatusTone> = { reported: 'success', attention: 'warning', unknown: 'neutral', info: 'info' };
+const verification = computed(() => report.value ? doctorVerification(report.value) : 'unverified');
 const summary = computed(() => report.value ? doctorSupportSummary(report.value) : '');
 const needsAttention = computed(() => report.value?.checks.filter((check) => check.state === 'attention').length ?? 0);
 const unknown = computed(() => report.value?.checks.filter((check) => check.state === 'unknown').length ?? 0);
@@ -66,7 +67,9 @@ onBeforeUnmount(() => { disposed = true; controller?.abort(); controller = null;
     <p class="doctor-scope">{{ t('ui.doctor.scope') }}</p>
     <p v-if="running" role="status">{{ t('ui.doctor.running') }}</p>
     <template v-if="report">
-      <p role="status" aria-live="polite">{{ t('ui.doctor.result', { attention: needsAttention, unknown, time: checkedAt }) }}</p>
+      <p role="status" aria-live="polite">
+        <span v-if="verification !== 'complete'">{{ t(`ui.doctor.${verification}`) }} </span>
+        {{ t('ui.doctor.result', { attention: needsAttention, unknown, time: checkedAt }) }}</p>
       <ul class="doctor-checks">
         <li v-for="check in report.checks" :key="check.id" class="panel doctor-check" :data-check="check.id" :data-state="check.state">
           <div class="doctor-check__heading">
