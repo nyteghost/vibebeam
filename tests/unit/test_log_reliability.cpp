@@ -8,15 +8,27 @@ using nlohmann::json;
 TEST(PhysicalBaseline, DisabledMonitorIsNotActiveAndNullNamesUseIdentity) {
   const auto result = remote_display_topology::parse_physical_baseline(json::array({
     {{"device_id", "physical"}, {"friendly_name", nullptr}, {"info", nullptr}},
-    {{"device_id", "active"}, {"display_name", "DP-1"}, {"info", {{"primary", true}}}}
+#ifdef _WIN32
+    {{"device_id", "missing-origin"}, {"info", {{"primary", true}}}},
+#endif
+    {{"device_id", "active"}, {"friendly_name", nullptr},
+     {"info", {{"primary", true}, {"origin_point", {{"x", -120}, {"y", 30}}}}}}
   }));
   ASSERT_TRUE(result);
+#ifdef _WIN32
+  // The Windows coordinator can only restore active displays with a known origin.
+  ASSERT_EQ(result->size(), 1);
+  EXPECT_EQ(result->front().x, -120);
+  EXPECT_EQ(result->front().y, 30);
+#else
   ASSERT_EQ(result->size(), 2);
   EXPECT_FALSE((*result)[0].active);
   EXPECT_FALSE((*result)[0].primary);
   EXPECT_EQ((*result)[0].label, "physical");
-  EXPECT_TRUE((*result)[1].active);
-  EXPECT_TRUE((*result)[1].primary);
+#endif
+  EXPECT_EQ(result->back().label, "active");
+  EXPECT_TRUE(result->back().active);
+  EXPECT_TRUE(result->back().primary);
 }
 
 TEST(PhysicalBaseline, MalformedObservationCannotProducePartialReplacement) {
