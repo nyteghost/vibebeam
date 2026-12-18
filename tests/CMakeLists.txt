@@ -649,7 +649,8 @@ sunshine_add_test_target(
     DEFINITIONS
     INCLUDE_DIRECTORIES
         "${SUNSHINE_TEST_REPOSITORY_ROOT}/third-party/nv-codec-headers/include"
-    LINK_LIBRARIES GTest::gmock GTest::gtest Boost::process
+    LINK_LIBRARIES GTest::gmock GTest::gtest Boost::process Boost::log Boost::format
+        nlohmann_json::nlohmann_json sunshine_test_moonlight_headers
     DEPENDENCIES
 )
 
