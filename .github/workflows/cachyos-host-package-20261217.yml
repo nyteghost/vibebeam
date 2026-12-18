@@ -1,4 +1,4 @@
-name: CachyOS host package (pinned master)
+name: CachyOS host package (December 17 master + build fix)
 permissions: {}
 on:
   push:
@@ -18,7 +18,7 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci-archlinux.yml
     with:
-      release_commit: 3e31063bcc0c69453e06e7745051043e5499d246
+      release_commit: f3fcc38f34bbb913ed0a0a645df599ba34a7c8f2
       release_version: 2.0.1-beta-host-download
       validation_only: true
       build_tests: true
