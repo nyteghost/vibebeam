@@ -33,7 +33,7 @@ namespace speedtest {
   }
 
   admission_e admission_t::try_begin(std::size_t active_sessions, const std::string &client_id,
-                                     leg_e leg, clock::time_point now) {
+                                     leg_e leg, clock::time_point now, std::string_view run_id) {
     if (active_sessions > 0) return admission_e::streaming;
     std::lock_guard lock(mutex);
     if (client_id.empty() || (!holder.empty() && (holder != client_id || cancelled()))) return admission_e::busy;
@@ -45,7 +45,10 @@ namespace speedtest {
       requests = 0;
     }
     if (requests >= 96) return admission_e::busy;
-    if (leg == leg_e::internet) next_internet = now + std::chrono::seconds(30);
+    if (leg == leg_e::internet) {
+      internet_run = run_id;
+      next_internet = now + std::chrono::seconds(30);
+    }
     if (holder.empty()) {
       holder = client_id;
       stopping.store(false, std::memory_order_relaxed);
@@ -60,12 +63,13 @@ namespace speedtest {
     auto &count = active.at(static_cast<std::size_t>(leg));
     if (!count || holder != client_id) return;
     --count;
+    if (leg == leg_e::internet) internet_run.clear();
     if (std::none_of(active.begin(), active.end(), [](auto n) { return n != 0; })) holder.clear();
   }
 
-  void admission_t::cancel(std::string_view client_id) {
+  void admission_t::cancel(std::string_view client_id, std::string_view run_id) {
     std::lock_guard lock(mutex);
-    if (!holder.empty() && holder == client_id) stopping.store(true, std::memory_order_relaxed);
+    if (!holder.empty() && holder == client_id && run_id == internet_run) stopping.store(true, std::memory_order_relaxed);
   }
 
   bool admission_t::consume(std::size_t bytes, clock::time_point now) {

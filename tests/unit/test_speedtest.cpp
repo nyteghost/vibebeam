@@ -250,3 +250,19 @@ TEST(SpeedtestAdmission, ConcurrentRequestsRespectGlobalSlots) {
   }
   EXPECT_EQ(admitted.load(), 4);
 }
+
+TEST(SpeedtestAdmission, LateCancellationCannotStopAnotherInternetRun) {
+  using namespace speedtest;
+  admission_t a;
+  const auto now = admission_t::clock::now();
+  ASSERT_EQ(a.try_begin(0, "pc", leg_e::internet, now, "new"), admission_e::ok);
+  a.cancel("pc", "old");
+  a.cancel("other", "new");
+  EXPECT_FALSE(a.cancelled());
+  a.cancel("pc", "new");
+  EXPECT_TRUE(a.cancelled());
+  a.end("pc", leg_e::internet);
+  ASSERT_EQ(a.try_begin(0, "pc"), admission_e::ok);
+  a.cancel("pc", "new");
+  EXPECT_FALSE(a.cancelled());
+}

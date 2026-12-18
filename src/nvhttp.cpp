@@ -7537,6 +7537,12 @@ launch_session->exact_target_hold.reset();
       response->close_connection_after_response = true;
     }
 
+    std::string_view speed_test_id(const req_https_t &request) {
+      const auto it = request->header.find("X-Vibe-Test-Id");
+      if (it == request->header.end() || it->second.size() > 64) return {};
+      return it->second;
+    }
+
     std::shared_ptr<speedtest_slot_t> begin_speed_test(const resp_https_t &response, const req_https_t &request, std::string_view what, speedtest::leg_e leg) {
       const auto client = get_verified_cert(request);
       if (!has_client_perm(client, PERM::_allow_view)) {
@@ -7550,7 +7556,8 @@ launch_session->exact_target_hold.reset();
         return nullptr;
       }
       auto slot = std::make_shared<speedtest_slot_t>(client_id, client->name, leg);
-      const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id, leg);
+      const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id, leg,
+        speedtest::admission_t::clock::now(), speed_test_id(request));
       if (admission != speedtest::admission_e::ok) {
         if (admission == speedtest::admission_e::streaming) {
           refuse_speed_test(response, SimpleWeb::StatusCode::client_error_conflict, what, client, "409 a stream is active"sv);
@@ -7904,7 +7911,7 @@ launch_session->exact_target_hold.reset();
       response->write(SimpleWeb::StatusCode::client_error_forbidden);
       return;
     }
-    speedtest::admission().cancel(client->uuid);
+    speedtest::admission().cancel(client->uuid, speed_test_id(request));
     response->write(SimpleWeb::StatusCode::success_ok);
   }
 

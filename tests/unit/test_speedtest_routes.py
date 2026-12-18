@@ -62,7 +62,7 @@ assert 'https_server.resource["^/actions/speedtest/cancel$"]["POST"] = speedTest
 assert 'http_server.resource["^/actions/speedtest/' not in source
 cancel = method(source, "void speedTestCancel(")
 assert "get_verified_cert(request)" in cancel and "PERM::_allow_view" in cancel
-assert "speedtest::admission().cancel(client->uuid)" in cancel
+assert "speedtest::admission().cancel(client->uuid, speed_test_id(request))" in cancel
 assert "parse_query_string" not in cancel
 assert "check_cancelled();" in source and "speedtest::admission().cancelled()" in source
 assert "CURLOPT_SSL_VERIFYPEER, 1L" in source

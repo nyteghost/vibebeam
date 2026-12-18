@@ -42,15 +42,17 @@ namespace speedtest {
   public:
     using clock = std::chrono::steady_clock;
     admission_e try_begin(std::size_t active_sessions, const std::string &client_id,
-                          leg_e leg = leg_e::down, clock::time_point now = clock::now());
+                          leg_e leg = leg_e::down, clock::time_point now = clock::now(),
+                          std::string_view run_id = {});
     void end(const std::string &client_id, leg_e leg = leg_e::down);
-    void cancel(std::string_view client_id);
+    void cancel(std::string_view client_id, std::string_view run_id = {});
     bool cancelled() const { return stopping.load(std::memory_order_relaxed); }
     bool consume(std::size_t bytes, clock::time_point now = clock::now());
 
   private:
     std::mutex mutex;
     std::string holder;
+    std::string internet_run;
     std::array<unsigned, 4> active {};
     std::atomic<bool> stopping {false};
     clock::time_point next_internet {}, refill {}, request_window {};
