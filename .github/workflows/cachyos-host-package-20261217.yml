@@ -1,9 +1,10 @@
-name: CachyOS host package (December 17 master + build fix)
+name: CachyOS host package (pinned master or integration)
 permissions: {}
 on:
   push:
     branches:
       - build/cachyos-host-20261217-3e31063
+      - integration/20261217
     paths:
       - .github/workflows/cachyos-host-package-20261217.yml
   workflow_dispatch:
@@ -18,8 +19,8 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci-archlinux.yml
     with:
-      release_commit: 5857f40a5dfe34ededffa03979e7f74dce069aa3
-      release_version: 2.0.2-mic.r20261217
+      release_commit: ${{ github.ref == 'refs/heads/integration/20261217' && github.sha || '5857f40a5dfe34ededffa03979e7f74dce069aa3' }}
+      release_version: ${{ github.ref == 'refs/heads/integration/20261217' && '2.0.2-mic.r20261218' || '2.0.2-mic.r20261217' }}
       validation_only: true
       build_tests: true
       use_self_hosted: false
