@@ -313,7 +313,7 @@ int main() {
  // Identity comparisons must protect a new or already-published owner.
  for(int mismatch=0;mismatch<5;++mismatch) {
    reset();auto owner=std::make_shared<launch_session_t>();owner->role=remote_session::role_e::monitor;
-   auto stale=std::make_shared<launch_session_t>(*owner);
+   auto stale=owner->clone_for_startup();
    if(mismatch==0)stale->unique_id="old";
    if(mismatch==1)stale->client_uuid="other";
    if(mismatch==2)++stale->role_generation;
