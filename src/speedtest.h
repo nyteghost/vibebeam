@@ -12,8 +12,10 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace speedtest {
   constexpr std::uint64_t down_max_bytes = 256ull << 20;
@@ -106,6 +108,21 @@ namespace speedtest {
   };
 
   /**
+   * @brief Server-owned worker. Stop permanently closes admission and drains the response before HTTPS teardown.
+   */
+  class internet_worker_t {
+  public:
+    // The task must handle its own exceptions and observe the stop token.
+    bool start(std::function<void(std::stop_token)> task);
+    void stop();
+
+  private:
+    std::mutex mutex;
+    bool stopping = false;
+    std::jthread worker;
+  };
+
+  /**
    * @brief Measures throughput, ignoring bytes received during a warm-up period.
    */
   class rate_meter_t {
@@ -142,7 +159,7 @@ namespace speedtest {
    * A direction that moved no bytes or threw leaves its rate empty and is named in error.
    */
   internet_result_t
-  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction = std::chrono::seconds(6));
+  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction = std::chrono::seconds(6), std::stop_token stop = {});
 
   /**
    * @brief Incompressible random payload, generated once.

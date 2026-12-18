@@ -7567,6 +7567,7 @@ launch_session->exact_target_hold.reset();
       std::chrono::steady_clock::time_point deadline;
       const std::function<void(std::uint64_t)> *on_bytes;
       CURL *curl = nullptr;
+      std::stop_token stop;
       std::uint64_t upload_remaining = 0;
     };
 
@@ -7598,7 +7599,8 @@ launch_session->exact_target_hold.reset();
     }
 
     int speedtest_xferinfo_cb(void *userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-      return std::chrono::steady_clock::now() >= static_cast<speedtest_curl_state_t *>(userdata)->deadline ? 1 : 0;
+      const auto &state = *static_cast<speedtest_curl_state_t *>(userdata);
+      return state.stop.stop_requested() || std::chrono::steady_clock::now() >= state.deadline ? 1 : 0;
     }
 
     constexpr int speedtest_connections = 4;
@@ -7635,8 +7637,8 @@ launch_session->exact_target_hold.reset();
      * Runs speedtest_connections parallel connections (matching the client's own legs) with curl_multi on the
      * calling thread, so the rate meter stays single-threaded. Throws on a connection or HTTP failure.
      */
-    speedtest::transfer_fn curl_speedtest_transfer() {
-      return [](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
+    speedtest::transfer_fn curl_speedtest_transfer(std::stop_token stop) {
+      return [stop](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
         speedtest_curl_set_t set;
         set.multi = curl_multi_init();
         if (!set.multi) {
@@ -7653,7 +7655,7 @@ launch_session->exact_target_hold.reset();
             throw std::runtime_error("could not create curl handle");
           }
           CURL *curl = conn->curl.get();
-          conn->state = speedtest_curl_state_t {deadline, &on_bytes, curl};
+          conn->state = speedtest_curl_state_t {deadline, &on_bytes, curl, stop};
           http::configure_curl_tls(curl);
           curl_easy_setopt(curl, CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
           curl_easy_setopt(curl, CURLOPT_USERAGENT, "Vibebeam-speedtest");
@@ -7692,11 +7694,12 @@ launch_session->exact_target_hold.reset();
         for (auto &conn : set.conns) start_request(*conn);
 
         std::size_t remaining = set.conns.size();
-        while (remaining > 0) {
+        while (remaining > 0 && !stop.stop_requested()) {
           int running = 0;
           if (const auto mcode = curl_multi_perform(set.multi, &running); mcode != CURLM_OK) {
             throw std::runtime_error(curl_multi_strerror(mcode));
           }
+          if (stop.stop_requested()) return;
           int queued = 0;
           while (CURLMsg *msg = curl_multi_info_read(set.multi, &queued)) {
             if (msg->msg != CURLMSG_DONE) continue;
@@ -7720,7 +7723,7 @@ launch_session->exact_target_hold.reset();
             if (code != CURLE_OK) {
               throw std::runtime_error(curl_easy_strerror(code));
             }
-            if (std::chrono::steady_clock::now() < deadline) {
+            if (!stop.stop_requested() && std::chrono::steady_clock::now() < deadline) {
               start_request(conn);
             }
             else {
@@ -7795,21 +7798,17 @@ launch_session->exact_target_hold.reset();
    * The test takes ~12 s, so it runs on its own thread and writes the response from there (as the
    * config-HTTP event stream does); the admission slot is released after that write.
    */
-  void speedTestInternet(resp_https_t response, req_https_t request) {
+  void speedTestInternet(resp_https_t response, req_https_t request, speedtest::internet_worker_t &internet_worker) {
     print_req<SunshineHTTPS>(request);
 
     auto slot = begin_speed_test(response, request, "Speed Test Internet"sv);
     if (!slot) return;
     // One internet test at a time on the host, whichever client asks: each one runs a 12 s Cloudflare test.
-    auto gate = std::make_shared<speedtest::internet_gate_holder_t>(speedtest::internet_gate());
-    if (!gate->entered()) {
-      refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, "Speed Test Internet"sv, get_verified_cert(request), "429 an internet test is already running"sv);
-      return;
-    }
-    std::thread([response, slot = std::move(slot), gate = std::move(gate)]() mutable {
+    const bool started = internet_worker.start([response, slot = std::move(slot)](std::stop_token stop) {
       // Nothing may escape this thread (std::terminate), and the slot is released on every path.
       try {
-        const auto result = speedtest::run_internet_test(curl_speedtest_transfer());
+        const auto result = speedtest::run_internet_test(curl_speedtest_transfer(stop), std::chrono::seconds(6), stop);
+        if (stop.stop_requested()) return;
         BOOST_LOG(info) << "[speedtest] internet for ["sv << slot->client_name << "]: down "sv
                         << (result.down_mbps ? std::format("{:.1f} Mbps"sv, *result.down_mbps) : "n/a"s) << ", up "sv
                         << (result.up_mbps ? std::format("{:.1f} Mbps"sv, *result.up_mbps) : "n/a"s)
@@ -7837,9 +7836,10 @@ launch_session->exact_target_hold.reset();
       catch (...) {
         BOOST_LOG(warning) << "[speedtest] internet test failed: unknown error"sv;
       }
-      slot.reset();
-      gate.reset();
-    }).detach();
+    });
+    if (!started) {
+      refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, "Speed Test Internet"sv, get_verified_cert(request), "429 an internet test is already running"sv);
+    }
   }
 
   /**
@@ -8328,6 +8328,7 @@ launch_session->exact_target_hold.reset();
 
     https_server_t https_server {config::nvhttp.cert, config::nvhttp.pkey};
     http_server_t http_server;
+    speedtest::internet_worker_t internet_worker;
     thread_pool_util::ThreadPool blocking_route_pool;
     blocking_route_pool.start(1);
     // Discovery routes are observation-only, so they must not queue behind the mutating
@@ -8661,7 +8662,9 @@ launch_session->exact_target_hold.reset();
     https_server.resource["^/actions/upload$"]["POST"] = uploadFile;
     https_server.resource["^/actions/speedtest/down$"]["GET"] = speedTestDown;
     https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;
-    https_server.resource["^/actions/speedtest/internet$"]["GET"] = speedTestInternet;
+    https_server.resource["^/actions/speedtest/internet$"]["GET"] = [&internet_worker](auto resp, auto req) {
+      speedTestInternet(std::move(resp), std::move(req), internet_worker);
+    };
 #if defined(__linux__)
     https_server.resource["^/actions/files$"]["GET"] = listHostFiles;
     https_server.resource["^/actions/download$"]["GET"] = downloadHostFile;
@@ -8806,6 +8809,8 @@ launch_session->exact_target_hold.reset();
       std::lock_guard pairing_lock {pairing_sessions_mutex};
       map_id_sess.clear();
     }
+    // The response deleter posts to the HTTPS executor. Drain the worker before stopping that executor.
+    internet_worker.stop();
     https_server.stop();
     http_server.stop();
 

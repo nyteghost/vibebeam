@@ -19,7 +19,8 @@ source = (Path(sys.argv[1]).resolve() / "src/nvhttp.cpp").read_text()
 
 assert 'https_server.resource["^/actions/speedtest/down$"]["GET"] = speedTestDown;' in source
 assert 'https_server.resource["^/actions/speedtest/up$"]["POST"] = speedTestUp;' in source
-assert 'https_server.resource["^/actions/speedtest/internet$"]["GET"] = speedTestInternet;' in source
+internet_path = 'https_server.resource["^/actions/speedtest/internet$"]["GET"]'
+assert internet_path in source
 
 down = method(source, "void speedTestDown(")
 up = method(source, "void speedTestUp(")
@@ -37,8 +38,16 @@ for name, body in (("speedTestDown", down), ("speedTestUp", up)):
 
 internet = method(source, "void speedTestInternet(")
 assert "begin_speed_test(" in internet, "speedTestInternet skips begin_speed_test"
-assert "std::thread" in internet
+assert ".detach()" not in internet, "internet worker can outlive HTTPS and its response executor"
 assert "run_internet_test(" in internet
+assert "internet_worker.start(" in internet
+registered = method(source, internet_path)
+assert "speedTestInternet(" in registered and "internet_worker" in registered
+assert "curl_speedtest_transfer(stop)" in internet
+assert internet.index("stop.stop_requested()", internet.index("run_internet_test(")) < internet.index("response->write(")
+shutdown = source.index("shutdown_event->view();", source.index("https_server_t https_server"))
+assert source.index("internet_worker.stop();", shutdown) < source.index("https_server.stop();", shutdown)
+assert "stop.stop_requested()" in method(source, "speedtest::transfer_fn curl_speedtest_transfer(")
 
 # Reject an oversized upload before it can take the admission slot, and before the body is read.
 assert "client_error_payload_too_large" in up

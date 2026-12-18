@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <charconv>
 #include <exception>
+#include <memory>
 #include <random>
+#include <utility>
 
 namespace speedtest {
   std::optional<std::uint64_t>
@@ -71,6 +73,34 @@ namespace speedtest {
     return instance;
   }
 
+  bool internet_worker_t::start(std::function<void(std::stop_token)> task) {
+    std::lock_guard lock {mutex};
+    if (stopping) return false;
+    auto gate = std::make_unique<internet_gate_holder_t>(internet_gate());
+    if (!gate->entered()) return false;
+
+    // Only a finished task can have released the gate. Never queue behind a live transfer.
+    if (worker.joinable()) worker.join();
+    worker = std::jthread([gate = std::move(gate), task = std::move(task)](std::stop_token stop) {
+      task(stop);
+    });
+    return true;
+  }
+
+  void internet_worker_t::stop() {
+    std::jthread draining;
+    {
+      std::lock_guard lock {mutex};
+      stopping = true;
+      draining = std::move(worker);
+    }
+    // Stop callbacks and response destruction must run outside the admission lock.
+    if (draining.joinable()) {
+      draining.request_stop();
+      draining.join();
+    }
+  }
+
   rate_meter_t::rate_meter_t(std::chrono::steady_clock::time_point start, std::chrono::milliseconds warmup):
       start {start},
       measure_start {start + warmup} {}
@@ -108,7 +138,7 @@ namespace speedtest {
   }
 
   internet_result_t
-  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction) {
+  run_internet_test(const transfer_fn &transfer, std::chrono::seconds per_direction, std::stop_token stop) {
     internet_result_t result;
     const auto measure = [&](bool upload) -> std::optional<double> {
       const char *label = upload ? "upload" : "download";
@@ -136,8 +166,8 @@ namespace speedtest {
       }
       return rate;
     };
-    result.down_mbps = measure(false);
-    result.up_mbps = measure(true);
+    if (!stop.stop_requested()) result.down_mbps = measure(false);
+    if (!stop.stop_requested()) result.up_mbps = measure(true);
     return result;
   }
 
