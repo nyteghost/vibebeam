@@ -57,3 +57,19 @@ assert "request->content.string(" not in up
 
 assert '"Content-Length"' in down
 assert "response->send(" in method(source, "void sendSpeedTestChunk(")
+
+assert 'https_server.resource["^/actions/speedtest/cancel$"]["POST"] = speedTestCancel;' in source
+assert 'http_server.resource["^/actions/speedtest/' not in source
+cancel = method(source, "void speedTestCancel(")
+assert "get_verified_cert(request)" in cancel and "PERM::_allow_view" in cancel
+assert "speedtest::admission().cancel(client->uuid)" in cancel
+assert "parse_query_string" not in cancel
+assert "check_cancelled();" in source and "speedtest::admission().cancelled()" in source
+assert "CURLOPT_SSL_VERIFYPEER, 1L" in source
+assert "CURLOPT_SSL_VERIFYHOST, 2L" in source
+assert "CURLOPT_FOLLOWLOCATION, 0L" in source
+assert "CURLOPT_MAX_SEND_SPEED_LARGE" in source and "CURLOPT_MAX_RECV_SPEED_LARGE" in source
+report = method(source, "void getStreamingCheck(")
+assert "stream_check::authorized(" in report
+assert "stream::video_observation(client->uuid)" in report
+assert "parse_query_string" not in report

@@ -7504,30 +7504,32 @@ launch_session->exact_target_hold.reset();
     /** @brief Releases the speed-test admission taken for a client, exactly once, on every path. */
     class speedtest_slot_t {
     public:
-      speedtest_slot_t(std::string client_id, std::string client_name):
+      speedtest_slot_t(std::string client_id, std::string client_name, speedtest::leg_e leg):
           client_name {std::move(client_name)},
-          client_id {std::move(client_id)} {}
+          client_id {std::move(client_id)},
+          leg {leg} {}
       speedtest_slot_t(const speedtest_slot_t &) = delete;
       speedtest_slot_t &operator=(const speedtest_slot_t &) = delete;
-      ~speedtest_slot_t() { speedtest::admission().end(client_id); }
+      ~speedtest_slot_t() {
+        if (held) speedtest::admission().end(client_id, leg);
+      }
+      bool held = false;
 
       const std::string client_name;
 
     private:
       std::string client_id;
+      speedtest::leg_e leg;
     };
 
     struct speedtest_down_stream_t {
       resp_https_t response;
       std::shared_ptr<speedtest_slot_t> slot;
       std::uint64_t remaining;
+      const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + 12s;
+      std::chrono::steady_clock::time_point check_stream {};
     };
 
-    /**
-     * @brief Check permission and admission for a speed-test request.
-     * @param what Short label for the permission log.
-     * @return The held slot (released when the last owner is destroyed), or nullptr after the refusal was written.
-     */
     /** @brief Write a refusal and log it (one info line) with the client name and the reason. */
     void refuse_speed_test(const resp_https_t &response, SimpleWeb::StatusCode status, std::string_view what, const verified_client_t &client, std::string_view reason) {
       BOOST_LOG(info) << "[speedtest] "sv << what << " refused for ["sv << (client ? client->name : "unknown"s) << "]: "sv << reason;
@@ -7535,35 +7537,45 @@ launch_session->exact_target_hold.reset();
       response->close_connection_after_response = true;
     }
 
-    std::shared_ptr<speedtest_slot_t> begin_speed_test(const resp_https_t &response, const req_https_t &request, std::string_view what) {
+    std::shared_ptr<speedtest_slot_t> begin_speed_test(const resp_https_t &response, const req_https_t &request, std::string_view what, speedtest::leg_e leg) {
       const auto client = get_verified_cert(request);
       if (!has_client_perm(client, PERM::_allow_view)) {
         log_permission_denied(what, "View"sv, client);
         refuse_speed_test(response, SimpleWeb::StatusCode::client_error_forbidden, what, client, "403 no View permission"sv);
         return nullptr;
       }
-      std::string client_id = client->uuid.empty() ? client->name : client->uuid;
+      const auto &client_id = client->uuid;
       if (client_id.empty()) {
         refuse_speed_test(response, SimpleWeb::StatusCode::client_error_forbidden, what, client, "403 client has no identity"sv);
         return nullptr;
       }
-      const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id);
+      auto slot = std::make_shared<speedtest_slot_t>(client_id, client->name, leg);
+      const auto admission = speedtest::admission().try_begin(rtsp_stream::get_all_session_uuids().size(), client_id, leg);
       if (admission != speedtest::admission_e::ok) {
         if (admission == speedtest::admission_e::streaming) {
           refuse_speed_test(response, SimpleWeb::StatusCode::client_error_conflict, what, client, "409 a stream is active"sv);
         }
         else {
-          refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, what, client, "429 another client is running a speed test"sv);
+          refuse_speed_test(response, SimpleWeb::StatusCode::client_error_too_many_requests, what, client, "429 speed test busy or rate limited"sv);
         }
         return nullptr;
       }
-      return std::make_shared<speedtest_slot_t>(std::move(client_id), client->name);
+      slot->held = true;
+      return slot;
     }
 
     void sendSpeedTestChunk(const std::shared_ptr<speedtest_down_stream_t> &state) {
       if (!state->remaining) return;
       const auto &chunk = speedtest::payload();
       const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(state->remaining, chunk.size()));
+      // The client treats a truncated Content-Length as a failed leg. Never
+      // block the TLS I/O thread sleeping to enforce a bandwidth limit.
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= state->deadline || !speedtest::admission().consume(count, now)) return;
+      if (now >= state->check_stream) {
+        if (rtsp_stream::session_count_no_cleanup()) return;
+        state->check_stream = now + 100ms;
+      }
       state->remaining -= count;
       state->response->write(chunk.data(), count);
       if (state->remaining) {
@@ -7594,7 +7606,7 @@ launch_session->exact_target_hold.reset();
       // Do not count an HTTP error body as data: returning a short count aborts the transfer.
       long http_status = 0;
       curl_easy_getinfo(state.curl, CURLINFO_RESPONSE_CODE, &http_status);
-      if (http_status >= 400) {
+      if (http_status < 200 || http_status >= 300) {
         return 0;
       }
       const auto count = size * nmemb;
@@ -7657,6 +7669,16 @@ launch_session->exact_target_hold.reset();
      */
     speedtest::transfer_fn curl_speedtest_transfer(std::stop_token stop) {
       return [stop](bool upload, std::chrono::steady_clock::time_point deadline, const std::function<void(std::uint64_t)> &on_bytes) {
+        auto next_check = std::chrono::steady_clock::time_point {};
+        auto check_cancelled = [&] {
+          if (stop.stop_requested() || speedtest::admission().cancelled()) throw std::runtime_error("cancelled");
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= next_check) {
+            if (rtsp_stream::session_count_no_cleanup()) throw std::runtime_error("stream started");
+            next_check = now + 100ms;
+          }
+        };
+        check_cancelled();
         speedtest_curl_set_t set;
         set.multi = curl_multi_init();
         if (!set.multi) {
@@ -7677,6 +7699,13 @@ launch_session->exact_target_hold.reset();
           http::configure_curl_tls(curl);
           curl_easy_setopt(curl, CURLOPT_URL, upload ? "https://speed.cloudflare.com/__up" : "https://speed.cloudflare.com/__down?bytes=25000000");
           curl_easy_setopt(curl, CURLOPT_USERAGENT, "Vibebeam-speedtest");
+          curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+          curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
+          curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
+          // Four connections at 62.5 MB/s each, fixed origin, no redirect.
+          constexpr curl_off_t per_connection = 250'000'000 / speedtest_connections;
+          curl_easy_setopt(curl, CURLOPT_MAX_RECV_SPEED_LARGE, per_connection);
+          curl_easy_setopt(curl, CURLOPT_MAX_SEND_SPEED_LARGE, per_connection);
           curl_easy_setopt(curl, CURLOPT_SSLVERSION, CURL_SSLVERSION_TLSv1_2);
           curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
           curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -7712,7 +7741,8 @@ launch_session->exact_target_hold.reset();
         for (auto &conn : set.conns) start_request(*conn);
 
         std::size_t remaining = set.conns.size();
-        while (remaining > 0 && !stop.stop_requested()) {
+        while (remaining > 0) {
+          check_cancelled();
           int running = 0;
           if (const auto mcode = curl_multi_perform(set.multi, &running); mcode != CURLM_OK) {
             throw std::runtime_error(curl_multi_strerror(mcode));
@@ -7735,7 +7765,7 @@ launch_session->exact_target_hold.reset();
             }
             long http_status = 0;
             curl_easy_getinfo(conn.curl.get(), CURLINFO_RESPONSE_CODE, &http_status);
-            if (http_status >= 400) {
+            if (http_status < 200 || http_status >= 300) {
               throw std::runtime_error("HTTP " + std::to_string(http_status));
             }
             if (code != CURLE_OK) {
@@ -7771,7 +7801,8 @@ launch_session->exact_target_hold.reset();
       return;
     }
 
-    auto slot = begin_speed_test(response, request, "Speed Test Down"sv);
+    auto slot = begin_speed_test(response, request, "Speed Test Down"sv,
+                                 *bytes == 1 ? speedtest::leg_e::probe : speedtest::leg_e::down);
     if (!slot) return;
     BOOST_LOG(debug) << "[speedtest] down for ["sv << slot->client_name << "]: "sv << *bytes << " bytes"sv;
     SimpleWeb::CaseInsensitiveMultimap headers;
@@ -7798,9 +7829,14 @@ launch_session->exact_target_hold.reset();
       refuse_speed_test(response, SimpleWeb::StatusCode::client_error_payload_too_large, "Speed Test Up"sv, get_verified_cert(request), "413 body exceeds the upload limit"sv);
       return;
     }
-    const auto slot = begin_speed_test(response, request, "Speed Test Up"sv);
+    const auto slot = begin_speed_test(response, request, "Speed Test Up"sv, speedtest::leg_e::upload);
     if (!slot) return;
     const std::size_t content_size = request->content.size();
+    if (!speedtest::admission().consume(content_size)) {
+      response->write(SimpleWeb::StatusCode::client_error_too_many_requests);
+      response->close_connection_after_response = true;
+      return;
+    }
     BOOST_LOG(debug) << "[speedtest] up for ["sv << slot->client_name << "]: "sv << content_size << " bytes"sv;
 
     SimpleWeb::CaseInsensitiveMultimap headers;
@@ -7819,7 +7855,7 @@ launch_session->exact_target_hold.reset();
   void speedTestInternet(resp_https_t response, req_https_t request, speedtest::internet_worker_t &internet_worker) {
     print_req<SunshineHTTPS>(request);
 
-    auto slot = begin_speed_test(response, request, "Speed Test Internet"sv);
+    auto slot = begin_speed_test(response, request, "Speed Test Internet"sv, speedtest::leg_e::internet);
     if (!slot) return;
     // One internet test at a time on the host, whichever client asks: each one runs a 12 s Cloudflare test.
     const bool started = internet_worker.start([response, slot = std::move(slot)](std::stop_token stop) {
@@ -7860,11 +7896,23 @@ launch_session->exact_target_hold.reset();
     }
   }
 
+  // Cancellation is idempotent and affects only the verified caller's own job.
+  void speedTestCancel(resp_https_t response, req_https_t request) {
+    const auto client = get_verified_cert(request);
+    response->close_connection_after_response = true;
+    if (!has_client_perm(client, PERM::_allow_view) || client->uuid.empty()) {
+      response->write(SimpleWeb::StatusCode::client_error_forbidden);
+      return;
+    }
+    speedtest::admission().cancel(client->uuid);
+    response->write(SimpleWeb::StatusCode::success_ok);
+  }
+
   /**
    * @brief Apply a runtime bitrate request from a verified client to its active sessions.
    * Writes the result (status_code, applied bitrate) into @p tree.
    */
-  void apply_runtime_bitrate(const verified_client_t &verified_client, const int requested, pt::ptree &tree) {
+  void apply_runtime_bitrate(const verified_client_t &verified_client, const int requested, pt::ptree &tree, std::string_view stress_session = {}) {
     if (requested <= 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7887,7 +7935,14 @@ launch_session->exact_target_hold.reset();
       BOOST_LOG(info) << "Clamped requested bitrate "sv << requested << " kbps to "sv << applied << " kbps"sv;
     }
 
-    const int updated = stream::set_bitrate_for_sessions(verified_client->uuid, applied);
+    // An empty UUID is the internal broadcast selector, never a valid remote target.
+    if (verified_client->uuid.empty()) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 403);
+      tree.put("root.<xmlattr>.status_message", "Missing paired client identity");
+      return;
+    }
+    const int updated = stream::set_bitrate_for_sessions(verified_client->uuid, applied, stress_session);
     if (updated < 0) {
       tree.put("root.bitrate", 0);
       tree.put("root.<xmlattr>.status_code", 400);
@@ -7911,8 +7966,7 @@ launch_session->exact_target_hold.reset();
   }
 
   void setBitrate(resp_https_t response, req_https_t request, const verified_client_t &verified_client) {
-    print_req<SunshineHTTPS>(request);
-
+    // Do not log generation guards, even at verbose level.
     pt::ptree tree;
     auto g = util::fail_guard([&]() {
       std::ostringstream data;
@@ -7928,7 +7982,14 @@ launch_session->exact_target_hold.reset();
     }
 
     auto args = request->parse_query_string();
-    apply_runtime_bitrate(verified_client, (int) util::from_view(get_arg(args, "bitrate", "0")), tree);
+    const auto generation = get_arg(args, "stress_session", "");
+    if (args.count("stress_session") && (args.count("stress_session") != 1 || generation.size() != 36)) {
+      tree.put("root.bitrate", 0);
+      tree.put("root.<xmlattr>.status_code", 400);
+      tree.put("root.<xmlattr>.status_message", "Invalid stress session");
+      return;
+    }
+    apply_runtime_bitrate(verified_client, (int) util::from_view(get_arg(args, "bitrate", "0")), tree, generation);
   }
 
   /**
@@ -8002,7 +8063,7 @@ launch_session->exact_target_hold.reset();
     const auto client = get_verified_cert(request);
     const bool allowed = has_client_perm(client, PERM::_allow_view);
     bool own_session = false;
-    if (client && allowed) {
+    if (client && allowed && !client->uuid.empty()) {
       const auto sessions = rtsp_stream::get_all_session_uuids();
       own_session = std::find(sessions.begin(), sessions.end(), client->uuid) != sessions.end();
     }
@@ -8012,6 +8073,7 @@ launch_session->exact_target_hold.reset();
       return;
     }
     auto report = stream_check::base_report();
+    report["session"] = stream_check::session_report(stream::video_observation(client->uuid));
     report["host_version"] = PROJECT_VERSION;
     report["host_commit"] = PROJECT_VERSION_COMMIT;
 #if defined(__linux__)
@@ -8683,6 +8745,7 @@ launch_session->exact_target_hold.reset();
     https_server.resource["^/actions/speedtest/internet$"]["GET"] = [&internet_worker](auto resp, auto req) {
       speedTestInternet(std::move(resp), std::move(req), internet_worker);
     };
+    https_server.resource["^/actions/speedtest/cancel$"]["POST"] = speedTestCancel;
 #if defined(__linux__)
     https_server.resource["^/actions/files$"]["GET"] = listHostFiles;
     https_server.resource["^/actions/download$"]["GET"] = downloadHostFile;
@@ -8853,6 +8916,7 @@ launch_session->exact_target_hold.reset();
   void revoke_paired_client_access(const std::string_view uuid) {
     // Revocation takes effect even if terminal already owns runtime teardown.
     forget_tls_client_identities_for_uuid(uuid);
+    speedtest::admission().cancel(uuid);
     host_stream_control::activity_guard_t activity;
     if (!activity) return;
     // The caller has already disabled or removed the live pairing record.

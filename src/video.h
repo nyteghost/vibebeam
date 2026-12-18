@@ -9,6 +9,8 @@
 #include "platform/common.h"
 #include "pyrowave_policy.h"
 #include "video_policy.h"
+#include "stream_observation.h"
+#include <memory>
 #include "video_capture_source.h"
 #include "thread_safe.h"
 #include "video_colorspace.h"
@@ -97,6 +99,8 @@ namespace video {
     // is PyroWave, which pins and reads each capture image's own texture and
     // keyed mutex, so the capture must give every image a stable copy.
     bool shared_capture_pyrowave = false;
+    // Absent on probes and non-GameStream capture jobs.
+    std::shared_ptr<stream_check::observations_t> observations {};
   };
 
   platf::mem_type_e map_base_dev_type(AVHWDeviceType type);

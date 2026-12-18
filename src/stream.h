@@ -174,6 +174,7 @@ namespace stream {
   };
 
   std::vector<session_info_t> get_all_session_info();
+  std::optional<stream_check::sample_t> video_observation(const std::string &client_uuid);
 
   void request_idr_for_all_sessions();
 
@@ -183,7 +184,7 @@ namespace stream {
    * @param bitrate_kbps New encoder bitrate in kbps (already clamped by the caller).
    * @return Number of sessions updated.
    */
-  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps);
+  int set_bitrate_for_sessions(const std::string &client_uuid, int bitrate_kbps, std::string_view stress_session = {});
 
   /**
    * @brief Whether a client currently has a running streaming session.

@@ -17,6 +17,7 @@ TESTS = r'''
 int main() {
   for (const auto &profile : {"profile-a", "profile-b"}) {
     rtsp_stream::launch_session_t pending {};
+    pending.iv.resize(16);
     pending.id = 41;
     pending.client_uuid = "paired-owner";
     pending.role = remote_session::role_e::monitor;

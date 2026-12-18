@@ -113,6 +113,7 @@ auto expired_remote_input_owners(const std::vector<pending_owner_t> &v) {return 
 struct rates {int capture_framerate=60,encoding_framerate=60;};std::optional<rates> parse_requested_framerate(std::string_view){return rates{};}
 }
 struct launch_session_t {
+ std::atomic_bool setup_mic {false};
  int guide_button=0;
  std::shared_ptr<launch_session_t> clone_for_startup() const;
  bool monitor_stream_published=false;

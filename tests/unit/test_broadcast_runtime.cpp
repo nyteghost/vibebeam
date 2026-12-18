@@ -354,3 +354,24 @@ namespace {
     close(owner);
   }
 }  // namespace
+
+TEST_F(BroadcastRuntime, StressStepsRejectStaleAmbiguousAndForeignSessions) {
+  prepare(1);
+  auto owner = broadcast.ref();
+  session_data_t a {"A", mail}, b {"B", mail};
+  owner->sessions = {a.view(), b.view()};
+  owner->sessions[0].stress_session = "current";
+  owner->sessions[1].stress_session = "other";
+  EXPECT_EQ(controls.set_bitrate_for_sessions("A", 12000, "other"), 0);
+  EXPECT_EQ(controls.set_bitrate_for_sessions("A", 12000, "stale"), 0);
+  EXPECT_EQ(controls.set_bitrate_for_sessions("", 12000, "current"), 0);
+  EXPECT_EQ(admissions, 0);
+  EXPECT_EQ(controls.set_bitrate_for_sessions("A", 12000, "current"), 1);
+  EXPECT_EQ(a.bitrate, 12000);
+  EXPECT_EQ(b.bitrate, 1000);
+  owner->sessions.push_back(a.view());
+  EXPECT_EQ(controls.set_bitrate_for_sessions("A", 24000, "current"), 0);
+  EXPECT_EQ(a.bitrate, 12000);
+  EXPECT_EQ(admissions, 1);
+  close(owner);
+}

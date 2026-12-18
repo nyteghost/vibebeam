@@ -36,6 +36,7 @@ namespace {
     ls.device_name = "device-name";
     ls.input_only = true;
     ls.gcpersist = true;
+    ls.setup_mic.store(true);
     ls.perm = crypto::PERM::_all;
     ls.fps = 120;
     ls.client_do_cmds.push_back(crypto::command_entry_t {"do-cmd", true});
@@ -91,6 +92,7 @@ TEST(RtspStartupSnapshot, CopiesAllConsumedFields) {
   EXPECT_EQ(clone->device_name, source.device_name);
   EXPECT_EQ(clone->input_only, source.input_only);
   EXPECT_EQ(clone->gcpersist, source.gcpersist);
+  EXPECT_EQ(clone->setup_mic.load(), source.setup_mic.load());
   EXPECT_EQ(clone->perm, source.perm);
   EXPECT_EQ(clone->fps, source.fps);
 

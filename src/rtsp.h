@@ -92,7 +92,22 @@ namespace rtsp_stream {
     int gcmap;
     bool gcpersist = false;
     // The client completed "SETUP streamid=mic" (Foundation-compatible microphone stream).
-    std::atomic_bool setup_mic {false};
+    // Keep launch objects movable for Windows display recovery and deferred
+    // apply. Each snapshot owns its flag independently of the next handshake.
+    struct mic_setup_flag_t {
+      mic_setup_flag_t() = default;
+      mic_setup_flag_t(mic_setup_flag_t &&other) noexcept: value {other.load()} {}
+      mic_setup_flag_t &operator=(mic_setup_flag_t &&other) noexcept {
+        store(other.load());
+        return *this;
+      }
+
+      bool load() const noexcept { return value.load(); }
+      void store(bool requested) noexcept { value.store(requested); }
+
+    private:
+      std::atomic_bool value {false};
+    } setup_mic;
     input::guide_button_config_t guide_button;
     int playstation_gamepad_mask {};
 
