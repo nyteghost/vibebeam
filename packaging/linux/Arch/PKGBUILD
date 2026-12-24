@@ -79,6 +79,7 @@ makedepends=(
   "gcc${_gcc_dep_suffix}"
   'git'
   'kwin'  # public allocator headers/library for the native KWin GPU bridge
+  'libatomic'  # gcc14's libatomic.so is a link to this one, no longer pulled in by gcc
   'make'
   'ninja'
   'nodejs'
