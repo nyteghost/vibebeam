@@ -245,6 +245,17 @@ namespace remote_session {
     bool exclusive_retained_owner = false
   );
   [[nodiscard]] bool is_secondary_game_client(std::string_view app_owner_uuid, std::string_view caller_uuid);
+  /**
+   * Whether a resume attaches to the running game's capture instead of preparing a display.
+   * `secondary_can_prepare` is set where another client may prepare the app's own display once nobody is streaming.
+   */
+  [[nodiscard]] bool resume_joins_game_output(
+    bool secondary_client,
+    bool secondary_can_prepare,
+    bool stream_active,
+    bool retained_output_ready,
+    bool exclusive_retained_owner
+  );
   [[nodiscard]] std::string_view stream_start_response_key(bool launched_from_applist);
   [[nodiscard]] std::optional<control_completion_t> successful_control_completion(control_e control);
   [[nodiscard]] bool input_uses_display_or_audio(role_e role);

@@ -6290,13 +6290,20 @@ launch_session->exact_target_hold.reset();
         VDISPLAY::supportsRequestedResolutionCatalog();
     }
 #endif
-    const bool joining_existing_game_output =
-      secondary_game_client || remote_session::joins_existing_game_output(
-        remote_session::role_e::game,
-        !no_active_sessions,
-        retained_game_output_ready,
-        exclusive_retained_catalog_owner
-      );
+#ifdef __linux__
+    // The app's display lease can be reclaimed by any resuming client. After a
+    // paused restore only physical monitors remain, so joining would capture one.
+    constexpr bool secondary_can_prepare_display = true;
+#else
+    constexpr bool secondary_can_prepare_display = false;
+#endif
+    const bool joining_existing_game_output = remote_session::resume_joins_game_output(
+      secondary_game_client,
+      secondary_can_prepare_display,
+      !no_active_sessions,
+      retained_game_output_ready,
+      exclusive_retained_catalog_owner
+    );
 
     std::unordered_map<std::string, std::string> requested_runtime_overrides;
     if (auto running_app = proc::proc.resolve_app(current_appid)) {
@@ -6353,7 +6360,7 @@ launch_session->exact_target_hold.reset();
       }
     });
 
-    if (no_active_sessions && !secondary_game_client) {
+    if (no_active_sessions && !(secondary_game_client && joining_existing_game_output)) {
       config::set_runtime_config_overrides(std::move(requested_runtime_overrides));
       config::apply_config_now(std::ref(request_audio_hold));
       runtime_overrides_reapplied = true;

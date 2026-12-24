@@ -456,6 +456,20 @@ TEST(RemoteSession, SecondaryGameClientIsDeterminedByRunningAppOwner) {
   EXPECT_FALSE(remote_session::is_secondary_game_client("", "other"));
 }
 
+TEST(RemoteSession, SecondClientPreparesTheDisplayWhenNothingIsLeftToJoin) {
+  // Phone starts the desktop, leaves, the physical monitors return, then the TV resumes.
+  EXPECT_FALSE(remote_session::resume_joins_game_output(true, true, false, false, false));
+  // A live stream or a private output that is still up is shared, not modeset.
+  EXPECT_TRUE(remote_session::resume_joins_game_output(true, true, true, false, false));
+  EXPECT_TRUE(remote_session::resume_joins_game_output(true, true, false, true, false));
+  // Elsewhere a second client never prepares a display.
+  EXPECT_TRUE(remote_session::resume_joins_game_output(true, false, false, false, false));
+  // The app's own client is unaffected.
+  EXPECT_FALSE(remote_session::resume_joins_game_output(false, true, false, false, false));
+  EXPECT_FALSE(remote_session::resume_joins_game_output(false, false, false, true, true));
+  EXPECT_TRUE(remote_session::resume_joins_game_output(false, false, false, true, false));
+}
+
 TEST(RemoteSession, ApplistResumeUsesLaunchResponseShape) {
   EXPECT_EQ(remote_session::stream_start_response_key(true), "gamesession");
   EXPECT_EQ(remote_session::stream_start_response_key(false), "resume");
