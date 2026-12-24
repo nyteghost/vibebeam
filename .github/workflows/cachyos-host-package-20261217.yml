@@ -19,8 +19,8 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci-archlinux.yml
     with:
-      release_commit: ${{ github.ref == 'refs/heads/integration/20261217' && github.sha || '5857f40a5dfe34ededffa03979e7f74dce069aa3' }}
-      release_version: ${{ github.ref == 'refs/heads/integration/20261217' && '2.0.2-mic.r20261218' || '2.0.2-mic.r20261217' }}
+      release_commit: ${{ (github.ref == 'refs/heads/integration/20261217' || github.ref == 'refs/heads/fix/linux-7.4-virtual-display') && github.sha || '5857f40a5dfe34ededffa03979e7f74dce069aa3' }}
+      release_version: ${{ (github.ref == 'refs/heads/integration/20261217' || github.ref == 'refs/heads/fix/linux-7.4-virtual-display') && '2.0.2-mic.r20261224' || '2.0.2-mic.r20261217' }}
       validation_only: true
       build_tests: true
       use_self_hosted: false

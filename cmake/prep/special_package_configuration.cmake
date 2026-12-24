@@ -47,25 +47,42 @@ elseif(UNIX)
         if(NOT LIBVIRTUALDISPLAY_LINUX_ROOT OR NOT EXISTS "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/Makefile")
             message(FATAL_ERROR "libvirtualdisplay Linux assets are unavailable")
         endif()
-        file(GLOB VIBESHINE_DRM_HASH_INPUTS CONFIGURE_DEPENDS
-                "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/*.c"
-                "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/*.h")
-        list(FILTER VIBESHINE_DRM_HASH_INPUTS EXCLUDE REGEX "\\.mod\\.c$")
-        list(APPEND VIBESHINE_DRM_HASH_INPUTS
-                "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/Makefile"
-                "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/build-module"
-                "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/dkms.conf.in")
-        list(SORT VIBESHINE_DRM_HASH_INPUTS)
-        # The source identity is embedded in the configured root installer.
+        # Kernel fixes the pinned driver does not have yet go onto a build copy,
+        # so the submodule stays clean and the source identity below covers them.
+        set(VIBESHINE_DRM_PINNED_DIR "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm")
+        set(VIBESHINE_DRM_SOURCE_DIR "${CMAKE_CURRENT_BINARY_DIR}/vibeshine-drm-source")
+        set(_vibebeam_drm_patch
+                "${CMAKE_SOURCE_DIR}/packaging/linux/patches/vibeshine-drm/0001-linux-7.4-create-state.patch")
         # CONFIGURE_DEPENDS on the glob only notices files entering or leaving
         # it, not content changes to an existing driver source file.
+        file(GLOB _vibebeam_drm_pinned CONFIGURE_DEPENDS "${VIBESHINE_DRM_PINNED_DIR}/*")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
-                ${VIBESHINE_DRM_HASH_INPUTS})
+                ${_vibebeam_drm_pinned} "${_vibebeam_drm_patch}")
+        file(REMOVE_RECURSE "${VIBESHINE_DRM_SOURCE_DIR}")
+        file(COPY "${VIBESHINE_DRM_PINNED_DIR}/" DESTINATION "${VIBESHINE_DRM_SOURCE_DIR}")
+        find_program(VIBEBEAM_PATCH_EXECUTABLE patch REQUIRED)
+        execute_process(
+                COMMAND "${VIBEBEAM_PATCH_EXECUTABLE}" -p3 --batch --forward --fuzz=0 -i "${_vibebeam_drm_patch}"
+                WORKING_DIRECTORY "${VIBESHINE_DRM_SOURCE_DIR}"
+                RESULT_VARIABLE _vibebeam_drm_patch_result)
+        if(NOT _vibebeam_drm_patch_result EQUAL 0)
+            message(FATAL_ERROR "The Linux 7.4 display driver patch no longer applies; update it or drop it if the pinned driver has the change")
+        endif()
+        file(GLOB VIBESHINE_DRM_HASH_INPUTS
+                "${VIBESHINE_DRM_SOURCE_DIR}/*.c"
+                "${VIBESHINE_DRM_SOURCE_DIR}/*.h")
+        list(FILTER VIBESHINE_DRM_HASH_INPUTS EXCLUDE REGEX "\\.mod\\.c$")
+        list(APPEND VIBESHINE_DRM_HASH_INPUTS
+                "${VIBESHINE_DRM_SOURCE_DIR}/Makefile"
+                "${VIBESHINE_DRM_SOURCE_DIR}/build-module"
+                "${VIBESHINE_DRM_SOURCE_DIR}/dkms.conf.in")
+        list(SORT VIBESHINE_DRM_HASH_INPUTS)
+        # The source identity is embedded in the configured root installer.
         set(VIBESHINE_DRM_HASH_MATERIAL "")
         foreach(VIBESHINE_DRM_HASH_INPUT IN LISTS VIBESHINE_DRM_HASH_INPUTS)
             file(SHA256 "${VIBESHINE_DRM_HASH_INPUT}" VIBESHINE_DRM_INPUT_HASH)
             file(RELATIVE_PATH VIBESHINE_DRM_INPUT_NAME
-                    "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm"
+                    "${VIBESHINE_DRM_SOURCE_DIR}"
                     "${VIBESHINE_DRM_HASH_INPUT}")
             string(APPEND VIBESHINE_DRM_HASH_MATERIAL
                     "${VIBESHINE_DRM_INPUT_NAME}:${VIBESHINE_DRM_INPUT_HASH}\n")
@@ -93,7 +110,7 @@ elseif(UNIX)
         endif()
         string(REPLACE "${_vibebeam_unload_old}" "${_vibebeam_unload_new}" _vibebeam_drm_install "${_vibebeam_drm_install}")
         file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/vibeshine-drm-install" "${_vibebeam_drm_install}")
-        configure_file("${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/dkms.conf.in" vibeshine-drm-dkms.conf @ONLY)
+        configure_file("${VIBESHINE_DRM_SOURCE_DIR}/dkms.conf.in" vibeshine-drm-dkms.conf @ONLY)
         file(READ "${CMAKE_SOURCE_DIR}/src_assets/linux/misc/postinst" VIBESHINE_BASE_POSTINST)
         configure_file(packaging/linux/vibeshine-preinst.in preinst @ONLY)
         configure_file(packaging/linux/vibepollo-postinst.in postinst @ONLY)

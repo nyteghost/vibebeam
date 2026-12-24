@@ -166,6 +166,7 @@ jobs:
 
           module_build_dir="${RUNNER_TEMP}/vibeshine-drm-${kernel_release}"
           cp -a third-party/libvirtualdisplay-linux/linux/vibeshine-drm "${module_build_dir}"
+          patch -d "${module_build_dir}" -p3 --batch --forward --fuzz=0 < packaging/linux/patches/vibeshine-drm/0001-linux-7.4-create-state.patch
           write_drm_version_header "${module_build_dir}" "0.0.0"
           # The exact pinned helper was audited: it only compiles modules and
           # selects LLVM when required by the kernel; no signing or installation.
@@ -199,6 +200,7 @@ jobs:
           dkms_ci_version=0.0.1
           dkms_source="/usr/src/vibeshine-drm-${dkms_ci_version}"
           cp -a third-party/libvirtualdisplay-linux/linux/vibeshine-drm "${dkms_source}"
+          patch -d "${dkms_source}" -p3 --batch --forward --fuzz=0 < packaging/linux/patches/vibeshine-drm/0001-linux-7.4-create-state.patch
           write_drm_version_header "${dkms_source}" "${dkms_ci_version}"
           sed "s/@PROJECT_VERSION_NUMERIC@/${dkms_ci_version}/g" \
             "${dkms_source}/dkms.conf.in" >"${dkms_source}/dkms.conf"
@@ -516,6 +518,7 @@ jobs:
           grep -qx 'usr/libexec/vibeshine/vibeshine-drm-install' <<< "${package_files}"
           grep -qx 'usr/src/vibeshine-drm-[^/]*/dkms.conf' <<< "${package_files}"
           bsdtar -xOf "${package}" usr/libexec/vibeshine/vibeshine-drm-install | bash -n
+          bsdtar -xOf "${package}" 'usr/src/vibeshine-drm-*/vkms_plane.c' | grep -F '.atomic_create_state = vkms_plane_create_state' >/dev/null
           bsdtar -xOf "${package}" usr/libexec/vibeshine/vibepollo-session-controller | bash -n
           bsdtar -xOf "${package}" usr/libexec/vibeshine/vibepollo-machine-host | bash -n
           package_install_script="$(bsdtar -xOf "${package}" .INSTALL)"

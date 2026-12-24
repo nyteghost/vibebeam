@@ -277,7 +277,7 @@ else()
                 RENAME vibepollo.conf)
         install(FILES "${CMAKE_SOURCE_DIR}/packaging/linux/prelogin/apps.json"
                 DESTINATION "${SUNSHINE_ASSETS_DIR}/prelogin")
-        install(DIRECTORY "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/"
+        install(DIRECTORY "${VIBESHINE_DRM_SOURCE_DIR}/"
                 DESTINATION "${VIBESHINE_DRM_SOURCE_INSTALL_DIR}"
                 FILES_MATCHING
                 PATTERN "*.c"
@@ -289,7 +289,7 @@ else()
                 PATTERN "LICENSE*")
         install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vibeshine_drm_version.h"
                 DESTINATION "${VIBESHINE_DRM_SOURCE_INSTALL_DIR}")
-        install(PROGRAMS "${LIBVIRTUALDISPLAY_LINUX_ROOT}/vibeshine-drm/build-module"
+        install(PROGRAMS "${VIBESHINE_DRM_SOURCE_DIR}/build-module"
                 DESTINATION "${VIBESHINE_DRM_SOURCE_INSTALL_DIR}")
         install(FILES "${CMAKE_CURRENT_BINARY_DIR}/vibeshine-drm-dkms.conf"
                 DESTINATION "${VIBESHINE_DRM_SOURCE_INSTALL_DIR}"
